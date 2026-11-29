@@ -908,6 +908,30 @@ CREATE TABLE IF NOT EXISTS w4h.project_analyses (
   PRIMARY KEY (project_id, analysis_key)
 );
 
+-- REDCap connections (ADR-033): one per REDCap project linked to a W4H project. The API token
+-- is encrypted under TOKEN_SECRET (same helper as API keys) and never returned. `mapping` is the
+-- validated field choice; each sync replaces the mapped tables in `dataset_id`.
+CREATE TABLE IF NOT EXISTS w4h.redcap_connections (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES w4h.projects(id) ON DELETE CASCADE,
+  dataset_id text REFERENCES w4h.datasets(id) ON DELETE SET NULL,
+  label text NOT NULL,
+  api_url text NOT NULL,
+  token_enc text NOT NULL,
+  redcap_project_id text,
+  redcap_title text,
+  redcap_version text,
+  is_longitudinal boolean NOT NULL DEFAULT false,
+  mapping jsonb,
+  last_sync_at timestamptz,
+  last_sync_status text CHECK (last_sync_status IN ('succeeded', 'failed')),
+  last_sync_detail jsonb,
+  created_by integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_redcap_connections_project ON w4h.redcap_connections (project_id);
+
 -- Platform access requests (ADR-028): a prospective PI with a verified USC email asks for a
 -- Team admin account + initial team. Not an account until a Super admin fulfills it.
 CREATE TABLE IF NOT EXISTS w4h.access_requests (

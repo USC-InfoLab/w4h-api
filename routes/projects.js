@@ -1,7 +1,7 @@
 import express from 'express';
 import crypto from 'crypto';
 
-import { authenticateJwtOrApiKey, requireTeamAdmin } from '../auth.js';
+import { authenticate, authenticateJwtOrApiKey, requireTeamAdmin } from '../auth.js';
 import { authenticateJwtApiKeyOrProjectDbToken } from '../lib/middleware/projectDbTokenAuth.js';
 import { query } from '../db.js';
 import { isSuperAdmin, canManageTeamAsync, isTeamAdminOnTeam, USER_ROLES } from '../lib/utils/user.js';
@@ -20,6 +20,18 @@ import {
   listProjectAnalyses,
   removeProjectAnalysis,
 } from '../lib/project-analyses.js';
+import {
+  RedcapError,
+  createConnection as createRedcapConnection,
+  deleteConnection as deleteRedcapConnection,
+  getConnection as getRedcapConnection,
+  listConnections as listRedcapConnections,
+  readDictionary as readRedcapDictionary,
+  saveMapping as saveRedcapMapping,
+  syncConnection as syncRedcapConnection,
+} from '../lib/redcap.js';
+import { assertCanIngestDataset } from '../lib/ingest-csv.js';
+import { recordUsageEventSafe } from '../lib/utils/usage.js';
 
 const router = express.Router();
 
@@ -78,6 +90,13 @@ router.get('/:id/analyses', authenticateJwtOrApiKey, listProjectAnalysesHandler)
 router.post('/:id/analyses', authenticateJwtOrApiKey, addProjectAnalysisHandler);
 router.get('/:id/analyses/:key/notebook', authenticateJwtOrApiKey, exportProjectAnalysisNotebook);
 router.delete('/:id/analyses/:key', authenticateJwtOrApiKey, removeProjectAnalysisHandler);
+// REDCap (ADR-033). JWT only: connecting and syncing are interactive Admin actions.
+router.get('/:id/redcap', authenticate, listRedcapHandler);
+router.post('/:id/redcap', authenticate, createRedcapHandler);
+router.get('/:id/redcap/:cid/dictionary', authenticate, redcapDictionaryHandler);
+router.put('/:id/redcap/:cid/mapping', authenticate, saveRedcapMappingHandler);
+router.post('/:id/redcap/:cid/sync', authenticate, syncRedcapHandler);
+router.delete('/:id/redcap/:cid', authenticate, deleteRedcapHandler);
 
 const PROJECT_MEMBER_ROLES = new Set(['owner', 'editor', 'viewer']);
 
@@ -2239,6 +2258,143 @@ async function exportProjectAnalysisNotebook(req, res) {
   } catch (error) {
     console.error('exportProjectAnalysisNotebook error:', error);
     res.status(500).json({ error: error.message || 'Failed to build notebook' });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// REDCap (ADR-033): any REDCap instance, per project. Project participants see the status;
+// project Admins connect, map, sync and disconnect. The token is never returned.
+// ---------------------------------------------------------------------------
+
+function redcapFail(res, error, fallback) {
+  if (error instanceof RedcapError) return res.status(error.status).json({ error: error.message });
+  console.error(`${fallback}:`, error.message);
+  return res.status(500).json({ error: fallback });
+}
+
+async function redcapGate(req, res, { manage }) {
+  const projectId = await resolveProjectId(req.params.id);
+  if (!projectId) {
+    res.status(404).json({ error: 'Project not found' });
+    return null;
+  }
+  const ok = manage ? await canManageProject(projectId, req.user) : await canReadProject(projectId, req.user);
+  if (!ok) {
+    res.status(403).json({ error: manage ? 'Only a project Admin can manage REDCap' : 'Unauthorized' });
+    return null;
+  }
+  return projectId;
+}
+
+/** GET /projects/:id/redcap — connections (no tokens) and their last sync. */
+async function listRedcapHandler(req, res) {
+  const projectId = await redcapGate(req, res, { manage: false });
+  if (!projectId) return;
+  try {
+    res.json({ connections: await listRedcapConnections(projectId), can_manage: await canManageProject(projectId, req.user) });
+  } catch (error) {
+    redcapFail(res, error, 'Failed to list REDCap connections');
+  }
+}
+
+/** POST /projects/:id/redcap { api_url, token, label?, dataset_id? } — test, then store encrypted. */
+async function createRedcapHandler(req, res) {
+  const projectId = await redcapGate(req, res, { manage: true });
+  if (!projectId) return;
+  try {
+    const datasetId = req.body?.dataset_id ? String(req.body.dataset_id) : null;
+    if (datasetId && !(await isDatasetLinked(projectId, datasetId))) {
+      return res.status(400).json({ error: 'dataset_id is not linked to this project' });
+    }
+    const conn = await createRedcapConnection(projectId, {
+      apiUrl: req.body?.api_url,
+      token: req.body?.token,
+      label: req.body?.label,
+      datasetId,
+    }, req.user.id);
+    auditProjectAction(req, 'redcap.connect', projectId, {
+      details: { connection_id: conn.id, redcap_host: conn.redcap_host, redcap_project_id: conn.redcap_project_id },
+    });
+    res.status(201).json(conn);
+  } catch (error) {
+    redcapFail(res, error, 'Failed to connect to REDCap');
+  }
+}
+
+/** GET /projects/:id/redcap/:cid/dictionary — fields and instruments (names, types, identifier flags; no values). */
+async function redcapDictionaryHandler(req, res) {
+  const projectId = await redcapGate(req, res, { manage: true });
+  if (!projectId) return;
+  try {
+    const conn = await getRedcapConnection(projectId, req.params.cid, { withToken: true });
+    if (!conn) return res.status(404).json({ error: 'REDCap connection not found' });
+    res.json(await readRedcapDictionary(conn.api_url, conn.token));
+  } catch (error) {
+    redcapFail(res, error, 'Failed to read the REDCap data dictionary');
+  }
+}
+
+/** PUT /projects/:id/redcap/:cid/mapping { dataset_id, mapping } — validated against the live dictionary. */
+async function saveRedcapMappingHandler(req, res) {
+  const projectId = await redcapGate(req, res, { manage: true });
+  if (!projectId) return;
+  try {
+    const datasetId = String(req.body?.dataset_id || '');
+    if (!datasetId || !(await isDatasetLinked(projectId, datasetId))) {
+      return res.status(400).json({ error: 'Choose a dataset linked to this project' });
+    }
+    const ingest = await assertCanIngestDataset(req.user, datasetId);
+    if (!ingest.ok) return res.status(ingest.status || 403).json({ error: ingest.error });
+    const mapping = await saveRedcapMapping(projectId, req.params.cid, { datasetId, mapping: req.body?.mapping });
+    auditProjectAction(req, 'redcap.mapping.update', projectId, {
+      details: {
+        connection_id: String(req.params.cid),
+        dataset_id: datasetId,
+        fields: [mapping.wearable_id_field, mapping.start_field, mapping.end_field, mapping.arm_field, ...mapping.attributes,
+          ...mapping.instruments.flatMap((i) => [i.time_field, ...i.values])].filter(Boolean),
+      },
+    });
+    res.json({ ok: true, mapping });
+  } catch (error) {
+    redcapFail(res, error, 'Failed to save the REDCap mapping');
+  }
+}
+
+/** POST /projects/:id/redcap/:cid/sync — copy the mapped fields into the dataset (replaces those tables). */
+async function syncRedcapHandler(req, res) {
+  const projectId = await redcapGate(req, res, { manage: true });
+  if (!projectId) return;
+  const started = Date.now();
+  try {
+    const result = await syncRedcapConnection(projectId, req.params.cid, req.user);
+    auditProjectAction(req, 'redcap.sync', projectId, {
+      details: { connection_id: String(req.params.cid), status: 'succeeded', records: result.records, tables: result.tables },
+    });
+    recordUsageEventSafe({
+      userId: req.user.id,
+      eventType: 'redcap.sync',
+      durationMs: Date.now() - started,
+      metadata: { method: 'POST', route: '/projects/:id/redcap/:cid/sync', status: 200, row_count: Object.values(result.tables).reduce((a, b) => a + b, 0) },
+    });
+    res.json(result);
+  } catch (error) {
+    auditProjectAction(req, 'redcap.sync', projectId, {
+      details: { connection_id: String(req.params.cid), status: 'failed', error: String(error.message || '').slice(0, 200) },
+    });
+    redcapFail(res, error, 'REDCap sync failed');
+  }
+}
+
+/** DELETE /projects/:id/redcap/:cid — forget the connection and its token. Imported tables stay. */
+async function deleteRedcapHandler(req, res) {
+  const projectId = await redcapGate(req, res, { manage: true });
+  if (!projectId) return;
+  try {
+    if (!(await deleteRedcapConnection(projectId, req.params.cid))) return res.status(404).json({ error: 'REDCap connection not found' });
+    auditProjectAction(req, 'redcap.disconnect', projectId, { details: { connection_id: String(req.params.cid) } });
+    res.json({ ok: true });
+  } catch (error) {
+    redcapFail(res, error, 'Failed to remove the REDCap connection');
   }
 }
 
