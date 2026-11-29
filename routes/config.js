@@ -15,6 +15,7 @@ import { validatePassword } from '../lib/utils/password-validator.js';
 import { issueApiKeyForUser } from '../lib/utils/apiKeys.js';
 import { USER_ROLES } from '../lib/utils/user.js';
 import { isPilot, isInstallOwner, requireMailAdmin } from '../lib/install.js';
+import { encryptUserApiKey as encryptSecret, decryptUserApiKey as decryptSecret } from '../lib/utils/apiKeyCrypto.js';
 import { TEST_TASKS, currentSession, startSession, endSession } from '../lib/test-sessions.js';
 import { insertTeamWithAdmin } from './teams.js';
 import { buildUserSessionInfo } from './users.js';
@@ -165,6 +166,9 @@ router.post('/app-settings', auth.authenticate, auth.requirePlatformAdmin, postA
 router.post('/init-database', postInitDatabase);
 router.post('/admin-setup', postAdminSetup);
 router.post('/init-builtin', postInitBuiltin);
+// ADR-031 §6: the install owner downloads the recovery record again, after re-entering their password.
+router.post('/install-credentials/reveal', auth.authenticate, postRevealInstallCredentials);
+router.post('/install-credentials/reset-super-admin', auth.authenticate, postResetSuperAdminPassword);
 // Timed test sessions (ADR-031 §8): any signed-in person on a pilot install.
 router.get('/test-sessions', auth.authenticate, pilotOnly, getTestSession);
 router.post('/test-sessions/start', auth.authenticate, pilotOnly, postTestStart);
@@ -180,6 +184,7 @@ export default router;
 
 // Override only for tests outside Docker; the kit mounts the secret at the default path.
 const BUILTIN_PG_PASSWORD_FILE = process.env.W4H_BUILTIN_DB_PASSWORD_FILE || '/run/secrets/pg_password';
+const SUPER_ADMIN_PASSWORD_KEY = 'super_admin_password_enc';
 const BUILTIN_SUPER_ADMIN_EMAIL = 'superadmin@w4h.local';
 const SAMPLE_NOTEBOOK = 'import_fitbit_csv.ipynb';
 const PACKAGE_VERSION = fs.readJsonSync(path.join(__dirname, '../package.json')).version;
@@ -2135,6 +2140,12 @@ async function runInitBuiltin(req, res, { started, name, email, password, loadSa
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
           [String(personId)]
         );
+        // ADR-031 §6: encrypted under TOKEN_SECRET so the install owner can download it again later.
+        await run(
+          `INSERT INTO w4h.install_settings (key, value) VALUES ('${SUPER_ADMIN_PASSWORD_KEY}', $1)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [encryptSecret(superAdminPassword)]
+        );
         await client.query('COMMIT');
         committed = true;
       }
@@ -2232,6 +2243,119 @@ async function runInitBuiltin(req, res, { started, name, email, password, loadSa
     // Never echo the request body: it holds the person's password.
     console.error('init-builtin error:', error.message);
     return res.status(500).json({ success: false, error: 'Built-in setup failed', details: error.message });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Credential recovery (ADR-031 §6): the install owner can download the recovery record any
+// time after re-entering their own password. Every attempt is audited; nothing is logged.
+// ---------------------------------------------------------------------------
+
+/** Owner + password re-check. Returns { ok } or { status, error } (audits the denial). */
+async function checkOwnerStepUp(req, action) {
+  if (!isPilot() || !(await isInstallOwner(req.user))) {
+    writeAuditLogSafe(req, { action: `${action}_denied`, resourceType: 'user', resourceId: String(req.user?.id || ''), details: { reason: 'not_install_owner' } });
+    return { status: 403, error: 'Only the person who installed W4H on this computer can do this' };
+  }
+  const password = String(req.body?.password || '');
+  const r = await query(`SELECT password FROM w4h.users WHERE id = $1`, [req.user.id]);
+  const hash = r.rows[0]?.password;
+  if (!password || !hash || !bcrypt.compareSync(password, hash)) {
+    writeAuditLogSafe(req, { action: `${action}_denied`, resourceType: 'user', resourceId: String(req.user.id), details: { reason: 'wrong_password' } });
+    return { status: 401, error: 'Incorrect password' };
+  }
+  return { ok: true };
+}
+
+async function superAdminRow() {
+  const r = await query(
+    `SELECT id, email, password FROM w4h.users WHERE lower(email) = $1 AND role = $2 LIMIT 1`,
+    [BUILTIN_SUPER_ADMIN_EMAIL, USER_ROLES.SUPER_ADMIN]
+  );
+  return r.rows[0] || null;
+}
+
+/**
+ * The stored Super admin password, only if it still signs in: a password changed since
+ * (Settings, reset-password CLI) makes the stored copy stale, so it is deleted.
+ */
+async function storedSuperAdminPassword(admin) {
+  const r = await query(`SELECT value FROM w4h.install_settings WHERE key = $1`, [SUPER_ADMIN_PASSWORD_KEY]);
+  if (!r.rowCount) return { password: null, reason: 'not_stored' };
+  const plain = decryptSecret(r.rows[0].value);
+  if (plain && admin?.password && bcrypt.compareSync(plain, admin.password)) return { password: plain, reason: null };
+  await query(`DELETE FROM w4h.install_settings WHERE key = $1`, [SUPER_ADMIN_PASSWORD_KEY]);
+  return { password: null, reason: 'changed' };
+}
+
+async function recoveryRecord(superAdminPassword) {
+  let dbPassword = null;
+  try {
+    dbPassword = (await fs.readFile(BUILTIN_PG_PASSWORD_FILE, 'utf8')).trim();
+  } catch {
+    dbPassword = process.env.W4H_DB_MODE === 'builtin' ? (process.env.DB_PASSWORD || null) : null;
+  }
+  return {
+    super_admin_email: BUILTIN_SUPER_ADMIN_EMAIL,
+    super_admin_password: superAdminPassword,
+    db_user: process.env.DB_USER || 'w4h',
+    db_password: dbPassword,
+    version: appVersion(),
+    created_at: new Date().toISOString(),
+  };
+}
+
+/** POST /config/install-credentials/reveal { password } — the recovery record again. */
+async function postRevealInstallCredentials(req, res) {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const step = await checkOwnerStepUp(req, 'install.credentials.reveal');
+    if (!step.ok) return res.status(step.status).json({ error: step.error });
+    const admin = await superAdminRow();
+    const stored = await storedSuperAdminPassword(admin);
+    writeAuditLogSafe(req, {
+      action: 'install.credentials.reveal',
+      resourceType: 'user',
+      resourceId: String(req.user.id),
+      details: { super_admin_password: stored.password ? 'revealed' : stored.reason },
+    });
+    return res.json({
+      recovery: await recoveryRecord(stored.password),
+      // null password: installed before this feature, or changed since; offer a new one.
+      super_admin_password_status: stored.password ? 'available' : stored.reason,
+    });
+  } catch (error) {
+    console.error('reveal install credentials error:', error.message);
+    return res.status(500).json({ error: 'Could not read the recovery record' });
+  }
+}
+
+/** POST /config/install-credentials/reset-super-admin { password } — new random Super admin password. */
+async function postResetSuperAdminPassword(req, res) {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const step = await checkOwnerStepUp(req, 'install.credentials.reset_super_admin');
+    if (!step.ok) return res.status(step.status).json({ error: step.error });
+    const admin = await superAdminRow();
+    if (!admin) return res.status(404).json({ error: 'This installation has no built-in Super admin account' });
+    const fresh = crypto.randomBytes(18).toString('base64url');
+    const rounds = +process.env.BCRYPT_ROUNDS || 12;
+    await query(`UPDATE w4h.users SET password = $1, updated_at = now() WHERE id = $2`, [bcrypt.hashSync(fresh, rounds), admin.id]);
+    await query(
+      `INSERT INTO w4h.install_settings (key, value) VALUES ($1, $2)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [SUPER_ADMIN_PASSWORD_KEY, encryptSecret(fresh)]
+    );
+    writeAuditLogSafe(req, {
+      action: 'install.credentials.reset_super_admin',
+      resourceType: 'user',
+      resourceId: String(admin.id),
+      details: { by_install_owner: String(req.user.id) },
+    });
+    return res.json({ recovery: await recoveryRecord(fresh), super_admin_password_status: 'available' });
+  } catch (error) {
+    console.error('reset super admin error:', error.message);
+    return res.status(500).json({ error: 'Could not set a new Super admin password' });
   }
 }
 
