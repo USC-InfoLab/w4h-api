@@ -3,9 +3,17 @@ import { authenticate, requirePlatformAdmin } from '../auth.js';
 import { isSuperAdmin } from '../lib/utils/user.js';
 import { recordUsageEventSafe } from '../lib/utils/usage.js';
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
-import { scanPhiMessages } from '../lib/ai/phi.js';
+import { redactPhi, reviewPhi, scanPhiText } from '../lib/ai/phi.js';
 import { createClaudeMessage, streamClaudeMessage } from '../lib/ai/claude.js';
-import { buildSystemPrompt, normalizeMode } from '../lib/ai/prompt.js';
+import {
+  DEV_BILLING_SOURCE,
+  createClaudeCodeDevMessage,
+  streamClaudeCodeDevMessage,
+} from '../lib/ai/claude-code-dev.js';
+import { estimateTokens, stripSuggestions } from '../lib/ai/reply.js';
+import { readAttachments, withAttachments } from '../lib/ai/attachments.js';
+import { publicChatError } from '../lib/ai/errors.js';
+import { buildSystemPrompt } from '../lib/ai/prompt.js';
 import {
   authorizeAiCall,
   getAiStatus,
@@ -31,6 +39,20 @@ import {
 
 const router = express.Router();
 
+/** Where the previous question was asked: display names only, dropped if they look like PHI. */
+function previousContextFromBody(prev) {
+  if (!prev || typeof prev !== 'object') return null;
+  const name = (v) => {
+    const s = typeof v === 'string' ? v.replace(/[\r\n<>`"]/g, ' ').trim().slice(0, 120) : '';
+    return s && !scanPhiText(s).blocked ? s : null;
+  };
+  return {
+    shell: prev.shell === 'admin' ? 'admin' : 'app',
+    teamName: name(prev.team_name),
+    projectName: name(prev.project_name),
+  };
+}
+
 function contextFromBody(body = {}) {
   return {
     shell: body.shell === 'admin' ? 'admin' : 'app',
@@ -41,8 +63,7 @@ function contextFromBody(body = {}) {
     datasetId: body.dataset_id || null,
     docSlug: body.doc_slug ? String(body.doc_slug).slice(0, 200) : null,
     contributionSlug: body.contribution_slug ? String(body.contribution_slug).slice(0, 200) : null,
-    mode: normalizeMode(body.mode),
-    confirmNoPhi: !!body.confirm_no_phi,
+    previousContext: previousContextFromBody(body.previous_context),
     stream: body.stream === true,
   };
 }
@@ -84,7 +105,6 @@ router.patch('/settings/platform', authenticate, requirePlatformAdmin, async (re
       details: {
         enabled: settings.enabled,
         has_key: settings.has_key,
-        phi_filter: settings.ai_phi_filter,
       },
     });
     const teams = await listTeamQuotaRows();
@@ -128,7 +148,6 @@ router.patch('/settings/team/:teamId', authenticate, async (req, res) => {
       resourceId: teamId,
       details: {
         has_key: settings.has_key,
-        phi_filter: settings.ai_phi_filter,
         monthly_token_quota: settings.monthly_token_quota,
       },
     });
@@ -195,7 +214,7 @@ router.delete('/conversations/:id', authenticate, async (req, res) => {
 router.post('/chat', authenticate, async (req, res) => {
   const started = Date.now();
   const ctx = contextFromBody(req.body);
-  const messages = req.body?.messages;
+  let messages = req.body?.messages;
 
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: 'messages array required' });
@@ -204,6 +223,17 @@ router.post('/chat', authenticate, async (req, res) => {
     if ((msg.role !== 'user' && msg.role !== 'assistant') || typeof msg.content !== 'string') {
       return res.status(400).json({ error: 'Invalid message format' });
     }
+  }
+  // Earlier answers are replayed without suggestions or identifiers.
+  messages = messages.map((m) => (m.role === 'assistant'
+    ? { role: m.role, content: redactPhi(stripSuggestions(m.content)) || '(no answer)' }
+    : { role: m.role, content: m.content }));
+
+  const attached = readAttachments(req.body?.attachments);
+  if (attached.error) return res.status(400).json({ error: attached.error, code: 'ATTACHMENT_REJECTED' });
+  const { files } = attached;
+  if (files.length && messages[messages.length - 1].role !== 'user') {
+    return res.status(400).json({ error: 'Attachments need a question.' });
   }
 
   let auth;
@@ -222,45 +252,44 @@ router.post('/chat', authenticate, async (req, res) => {
     return res.status(auth.status || 403).json({ error: auth.error || 'AI not available', empty: auth.empty });
   }
 
-  const phiHit = scanPhiMessages(messages);
-  if (phiHit.blocked && auth.phiFilter === 'strict') {
+  // Always on: no setting or role skips this (ADR-014). Matched text goes back to its author
+  // only; usage and audit records hold reason names, never the text.
+  const phi = reviewPhi(messages, files);
+  const reasonsOf = (found) => [...new Set(found.map((f) => f.reason))];
+  if (phi.clear.length) {
     recordUsageEventSafe({
       userId: req.user.id,
       eventType: 'ai.chat_blocked',
       durationMs: Date.now() - started,
-      metadata: {
-        reasons: phiHit.reasons,
-        team_id: ctx.teamId,
-        route: ctx.route,
-        mode: ctx.mode,
-      },
+      metadata: { reasons: reasonsOf(phi.clear), team_id: ctx.teamId, route: ctx.route },
     });
     return res.status(400).json({
-      error: 'PHI-safe mode blocked this message. Remove identifiers, emails, GPS, or raw samples, then try again.',
+      error: 'Not sent: this contains an identifier. Remove it and try again.',
       code: 'PHI_BLOCKED',
-      reasons: phiHit.reasons,
+      reasons: reasonsOf(phi.clear),
+      findings: phi.clear,
     });
   }
-  if (phiHit.blocked && auth.phiFilter === 'permissive' && !ctx.confirmNoPhi) {
+  if (phi.unclear.length && req.body?.confirm_not_phi !== true) {
     return res.status(400).json({
-      error: 'This message looks like it may include identifiers. Confirm it contains no PHI to send in permissive mode.',
-      code: 'PHI_CONFIRM',
-      reasons: phiHit.reasons,
+      error: 'Not sent yet: this may contain PHI. Check the text below.',
+      code: 'PHI_REVIEW',
+      reasons: reasonsOf(phi.unclear),
+      findings: phi.unclear,
     });
   }
-  if (phiHit.blocked && auth.phiFilter === 'permissive') {
+  if (phi.unclear.length) {
     writeAuditLogSafe(req, {
       userId: req.user.id,
-      action: 'ai.chat_permissive',
+      action: 'ai.chat_phi_confirmed',
       resourceType: 'ai_chat',
-      details: { reasons: phiHit.reasons, team_id: ctx.teamId, mode: ctx.mode },
+      details: { reasons: reasonsOf(phi.unclear), team_id: ctx.teamId },
     });
   }
 
   let system;
   try {
     system = await buildSystemPrompt({
-      mode: ctx.mode,
       shell: ctx.shell,
       route: ctx.route,
       role: req.user.role,
@@ -271,62 +300,79 @@ router.post('/chat', authenticate, async (req, res) => {
       datasetId: ctx.datasetId,
       docSlug: ctx.docSlug,
       contributionSlug: ctx.contributionSlug,
-      phiFilter: auth.phiFilter,
+      previousContext: ctx.previousContext,
     });
   } catch (err) {
     console.error('ai chat prompt:', err);
     return res.status(500).json({ error: err.message || 'Chat error' });
   }
 
+  // Dev only (AI_DEV_PROVIDER=claude-code): authorizeAiCall marked this call for the
+  // developer's Claude Code sign-in instead of an Anthropic API key.
+  const useClaudeCodeDev = auth.billingSource === DEV_BILLING_SOURCE;
+  const createMessage = useClaudeCodeDev ? createClaudeCodeDevMessage : createClaudeMessage;
+  const streamMessage = useClaudeCodeDev ? streamClaudeCodeDevMessage : streamClaudeMessage;
+
+  const modelMessages = withAttachments(messages, files);
   const claudeArgs = {
     apiKey: auth.apiKey,
     model: auth.model,
     system,
-    messages: messages.map((m) => ({ role: m.role, content: m.content })),
-    maxTokens: ctx.mode === 'irb' || ctx.mode === 'analysis' ? 4096 : 2048,
+    messages: modelMessages,
+    maxTokens: 4096,
+  };
+
+  const errorBody = (err) => publicChatError(err, {
+    keyScope: auth.keyScope,
+    // Dev provider errors (sign in, npm install) are for the developer reading them.
+    isSuper: isSuperAdmin(req.user.role) || useClaudeCodeDev,
+  });
+
+  const recordTurn = (reply, conv, extra = {}) => recordUsageEventSafe({
+    userId: req.user.id,
+    eventType: 'ai.chat',
+    durationMs: Date.now() - started,
+    metadata: {
+      team_id: ctx.teamId,
+      billing_source: auth.billingSource,
+      key_scope: auth.keyScope,
+      model: reply.model,
+      input_tokens: reply.usage.input_tokens,
+      output_tokens: reply.usage.output_tokens,
+      conversation_id: conv?.id,
+      ...extra,
+    },
+  });
+
+  const saveTurn = (text) => {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
+    return appendTurn(req.user.id, req.body.conversation_id, {
+      userContent: lastUser,
+      assistantContent: text,
+      messages: [...messages, { role: 'assistant', content: text }],
+    });
   };
 
   const persistAndRecord = async (reply) => {
-    const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
-    const conv = await appendTurn(req.user.id, req.body.conversation_id, {
-      userContent: lastUser,
-      assistantContent: reply.text,
-      messages: [...messages, { role: 'assistant', content: reply.text }],
-    });
-
-    recordUsageEventSafe({
-      userId: req.user.id,
-      eventType: 'ai.chat',
-      durationMs: Date.now() - started,
-      metadata: {
-        team_id: ctx.teamId,
-        billing_source: auth.billingSource,
-        key_scope: auth.keyScope,
-        model: reply.model,
-        mode: ctx.mode,
-        input_tokens: reply.usage.input_tokens,
-        output_tokens: reply.usage.output_tokens,
-        conversation_id: conv?.id,
-      },
-    });
-
+    const conv = await saveTurn(reply.text);
+    recordTurn(reply, conv);
     return conv;
   };
 
   if (!ctx.stream) {
     try {
-      const reply = await createClaudeMessage(claudeArgs);
+      const reply = await createMessage(claudeArgs);
       const conv = await persistAndRecord(reply);
       res.json({
         reply: reply.text,
         conversation: conv,
         model: reply.model,
         usage: reply.usage,
-        phi_safe: auth.phiFilter !== 'permissive',
       });
     } catch (err) {
       console.error('ai chat:', err);
-      res.status(err.status || 500).json({ error: err.message || 'Chat error' });
+      // 502, not the provider's 401/403: those would read as the user's own session failing.
+      res.status(err.status === 429 ? 429 : 502).json(errorBody(err));
     }
     return;
   }
@@ -350,23 +396,51 @@ router.post('/chat', authenticate, async (req, res) => {
     if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(event)}\n\n`);
   };
 
+  let partial = '';
+  let partialInputTokens = 0;
+  // Stopped by the user: keep what they saw, and still count it. Claude bills a stopped
+  // answer, so skipping this would let Stop bypass the team quota.
+  const recordStopped = async () => {
+    const text = stripSuggestions(partial);
+    const usage = {
+      input_tokens: partialInputTokens
+        || estimateTokens(system + modelMessages.map((m) => m.content).join('')),
+      output_tokens: estimateTokens(partial),
+    };
+    let conv = null;
+    try {
+      if (text) conv = await saveTurn(`${text}\n\n_Stopped._`);
+    } finally {
+      recordTurn({ model: auth.model, usage }, conv, { stopped: true, usage_estimated: true });
+    }
+  };
+
+  let completed = false;
   try {
-    const reply = await streamClaudeMessage({
+    const reply = await streamMessage({
       ...claudeArgs,
-      onDelta: (text) => send({ type: 'delta', text }),
+      onDelta: (text) => {
+        partial += text;
+        send({ type: 'delta', text });
+      },
+      onUsage: (usage) => { partialInputTokens = usage.input_tokens; },
       signal: abortController.signal,
     });
+    completed = true;
     const conv = await persistAndRecord(reply);
     send({
       type: 'done',
       conversation: conv,
       model: reply.model,
       usage: reply.usage,
-      phi_safe: auth.phiFilter !== 'permissive',
     });
   } catch (err) {
-    console.error('ai chat stream:', err);
-    send({ type: 'error', error: err.message || 'Chat error' });
+    if (abortController.signal.aborted && !completed) {
+      await recordStopped().catch((e) => console.error('ai chat stopped turn:', e));
+    } else {
+      console.error('ai chat stream:', err);
+      send({ type: 'error', ...errorBody(err) });
+    }
   } finally {
     res.end();
   }

@@ -807,6 +807,7 @@ CREATE TABLE IF NOT EXISTS w4h.platform_ai_settings (
   anthropic_key_prefix text,
   model text NOT NULL DEFAULT 'claude-haiku-4-5-20251001',
   default_monthly_token_quota integer,
+  -- Unused: the PHI filter is always strict (ADR-014, 2026-11-28). Kept so old rows need no migration.
   ai_phi_filter text NOT NULL DEFAULT 'strict'
     CHECK (ai_phi_filter IN ('strict', 'permissive')),
   updated_at timestamptz NOT NULL DEFAULT now(),
@@ -823,6 +824,7 @@ CREATE TABLE IF NOT EXISTS w4h.team_ai_settings (
   anthropic_api_key_encrypted text,
   anthropic_key_prefix text,
   monthly_token_quota integer,
+  -- Unused: the PHI filter is always strict (ADR-014, 2026-11-28). Kept so old rows need no migration.
   ai_phi_filter text NOT NULL DEFAULT 'strict'
     CHECK (ai_phi_filter IN ('strict', 'permissive')),
   updated_at timestamptz NOT NULL DEFAULT now(),
