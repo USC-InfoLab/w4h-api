@@ -18,7 +18,7 @@ import { isPilot, isInstallOwner, requireMailAdmin } from '../lib/install.js';
 import { TEST_TASKS, currentSession, startSession, endSession } from '../lib/test-sessions.js';
 import { insertTeamWithAdmin } from './teams.js';
 import { buildUserSessionInfo } from './users.js';
-import { getMailerConfig, isMailerConfigured, sendMail } from '../lib/mailer.js';
+import { getMailerConfig, getRelayConfig, isMailerConfigured, isSmtpConfigured, mailVia, sendMail } from '../lib/mailer.js';
 import { normalizeClientUsageEvent, recordUsageEventSafe } from '../lib/utils/usage.js';
 import { writeAuditLog, writeAuditLogSafe } from '../lib/utils/audit.js';
 import { envFilePath, envExamplePath } from '../lib/env-path.js';
@@ -201,6 +201,8 @@ function installFlags() {
     db_mode: process.env.W4H_DB_MODE || null,
     install_type: isPilot() ? 'pilot' : 'external',
     mail_configured: isMailerConfigured(),
+    // 'smtp' (saved in Settings), 'relay' (W4H mail relay from Compose) or null (ADR-031 §7).
+    mail_via: mailVia(),
     // Usage "Send to W4H team" needs mail and a TELEMETRY_TO mailbox; the address itself stays server-side.
     telemetry_configured: isMailerConfigured() && !!String(process.env.TELEMETRY_TO || '').trim(),
   };
@@ -1558,6 +1560,14 @@ function getDatabaseSettings(req, res) {
   });
 }
 
+function safeHost(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
+}
+
 /** GET /config/mailer-settings — Get current SMTP settings (without password). */
 function getMailerSettings(req, res) {
   const cfg = getMailerConfig();
@@ -1569,6 +1579,10 @@ function getMailerSettings(req, res) {
     from: cfg.from,
     replyTo: cfg.replyTo,
     configured: isMailerConfigured(),
+    // SMTP saved in Settings wins; otherwise the W4H mail relay set in Compose (ADR-031 §7).
+    smtp_configured: isSmtpConfigured(),
+    via: mailVia(),
+    relay_host: getRelayConfig().configured ? safeHost(getRelayConfig().url) : null,
     hasPassword: !!cfg.pass
   });
 }
