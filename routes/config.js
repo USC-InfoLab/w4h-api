@@ -158,6 +158,7 @@ router.get('/audit-log', auth.authenticate, getAuditLog);
 router.get('/database-settings', auth.authenticate, auth.requirePlatformAdmin, getDatabaseSettings);
 router.get('/mailer-settings', auth.authenticate, requireMailAdmin, getMailerSettings);
 router.post('/mailer-settings', auth.authenticate, requireMailAdmin, postMailerSettings);
+router.delete('/mailer-settings', auth.authenticate, requireMailAdmin, deleteMailerSettings);
 router.post('/mailer-test', auth.authenticate, requireMailAdmin, postMailerTest);
 router.get('/app-settings', auth.authenticate, auth.requirePlatformAdmin, getAppSettings);
 router.post('/app-settings', auth.authenticate, auth.requirePlatformAdmin, postAppSettings);
@@ -1583,6 +1584,8 @@ function getMailerSettings(req, res) {
     smtp_configured: isSmtpConfigured(),
     via: mailVia(),
     relay_host: getRelayConfig().configured ? safeHost(getRelayConfig().url) : null,
+    // The relay is set in Compose, even while saved SMTP takes priority: offer "Switch back".
+    relay_available: getRelayConfig().configured,
     hasPassword: !!cfg.pass
   });
 }
@@ -1628,6 +1631,32 @@ async function postMailerSettings(req, res) {
     return res.status(500).json({
       success: false,
       error: error.code ? envSaveError(error) : 'Failed to save SMTP settings',
+      details: error.message
+    });
+  }
+}
+
+/**
+ * DELETE /config/mailer-settings — forget the saved SMTP server (ADR-031 §7). On a pilot install
+ * with the W4H mail relay, mail goes back through the relay; otherwise mail is off.
+ */
+async function deleteMailerSettings(req, res) {
+  try {
+    await writeEnvValues({
+      SMTP_HOST: '',
+      SMTP_PORT: '',
+      SMTP_SECURE: '',
+      SMTP_USER: '',
+      SMTP_PASS: '',
+      SMTP_FROM: '',
+      SMTP_REPLY_TO: ''
+    });
+    writeAuditLogSafe(req, { action: 'mail.smtp.cleared', resourceType: 'platform', details: { now_via: mailVia() } });
+    return res.json({ success: true, via: mailVia(), configured: isMailerConfigured() });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error.code ? envSaveError(error) : 'Failed to clear SMTP settings',
       details: error.message
     });
   }
