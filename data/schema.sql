@@ -892,6 +892,22 @@ CREATE TABLE IF NOT EXISTS w4h.project_reports (
 CREATE INDEX IF NOT EXISTS idx_project_reports_project
   ON w4h.project_reports (project_id, created_at DESC);
 
+-- Project analyses (ADR-032): what a project added to its Analytics tab. Built-ins
+-- (`builtin:*`) are shown by default; a row with hidden = true removes one. Other keys are
+-- published catalog slugs (w4h.contributions). No FK to contributions: a row survives a
+-- catalog change so an Admin can still see and remove it.
+CREATE TABLE IF NOT EXISTS w4h.project_analyses (
+  project_id uuid NOT NULL REFERENCES w4h.projects(id) ON DELETE CASCADE,
+  analysis_key text NOT NULL,
+  hidden boolean NOT NULL DEFAULT false,
+  position integer NOT NULL DEFAULT 0,
+  settings jsonb NOT NULL DEFAULT '{}'::jsonb,
+  added_by integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  added_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (project_id, analysis_key)
+);
+
 -- Platform access requests (ADR-028): a prospective PI with a verified USC email asks for a
 -- Team admin account + initial team. Not an account until a Super admin fulfills it.
 CREATE TABLE IF NOT EXISTS w4h.access_requests (

@@ -12,6 +12,14 @@ import { REPORT_MAX_BYTES, injectReportCsp, looksLikeHtml, sha256 } from '../lib
 import { renderDoc, stripLeadingTitleHeading } from '../lib/utils/md-render.js';
 import { preparePageHtml, sanitizePageHtml } from '../lib/utils/page-html.js';
 import { fetchIngestionSourcesForDatasets } from '../lib/dataset-metadata-summary.js';
+import {
+  addProjectAnalysis,
+  buildAnalysisNotebook,
+  isDatasetLinked,
+  isValidAnalysisKey,
+  listProjectAnalyses,
+  removeProjectAnalysis,
+} from '../lib/project-analyses.js';
 
 const router = express.Router();
 
@@ -66,6 +74,10 @@ router.get('/:id/reports', authenticateJwtOrApiKey, listProjectReports);
 router.post('/:id/reports', authenticateJwtOrApiKey, publishProjectReport);
 router.get('/:id/reports/:reportId/content', authenticateJwtOrApiKey, getProjectReportContent);
 router.delete('/:id/reports/:reportId', authenticateJwtOrApiKey, deleteProjectReport);
+router.get('/:id/analyses', authenticateJwtOrApiKey, listProjectAnalysesHandler);
+router.post('/:id/analyses', authenticateJwtOrApiKey, addProjectAnalysisHandler);
+router.get('/:id/analyses/:key/notebook', authenticateJwtOrApiKey, exportProjectAnalysisNotebook);
+router.delete('/:id/analyses/:key', authenticateJwtOrApiKey, removeProjectAnalysisHandler);
 
 const PROJECT_MEMBER_ROLES = new Set(['owner', 'editor', 'viewer']);
 
@@ -2120,6 +2132,113 @@ async function replaceProjectOrganizations(req, res) {
     res.json(fresh.rows);
   } catch (error) {
     res.status(500).json({ error: error.message || 'Failed to update organizations' });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Project analyses (ADR-032): the Analytics tab's added analyses, + Add analysis,
+// and Open as notebook. Readiness is computed for a dataset linked to the project.
+// ---------------------------------------------------------------------------
+
+/** Linked dataset id from ?dataset_id=, '' when absent; null when given but not linked. */
+async function linkedDatasetParam(projectId, raw) {
+  const datasetId = String(raw || '').trim();
+  if (!datasetId) return '';
+  return (await isDatasetLinked(projectId, datasetId)) ? datasetId : null;
+}
+
+/** GET /projects/:id/analyses?dataset_id= — added analyses (items) and what can be added (available). */
+async function listProjectAnalysesHandler(req, res) {
+  const projectId = await resolveProjectId(req.params.id);
+  if (!projectId) return res.status(404).json({ error: 'Project not found' });
+  if (!(await canReadProject(projectId, req.user))) {
+    return res.status(403).json({ error: 'Unauthorized' });
+  }
+  try {
+    const datasetId = await linkedDatasetParam(projectId, req.query.dataset_id);
+    if (datasetId === null) return res.status(400).json({ error: 'dataset_id is not linked to this project' });
+    const result = await listProjectAnalyses(projectId, datasetId || null);
+    res.json({ ...result, can_manage: await canManageProject(projectId, req.user) });
+  } catch (error) {
+    console.error('listProjectAnalyses error:', error);
+    res.status(500).json({ error: error.message || 'Failed to list project analyses' });
+  }
+}
+
+/** POST /projects/:id/analyses { key } — add a catalog analysis or restore a built-in (project Admin). */
+async function addProjectAnalysisHandler(req, res) {
+  const projectId = await resolveProjectId(req.params.id);
+  if (!projectId) return res.status(404).json({ error: 'Project not found' });
+  if (!(await canManageProject(projectId, req.user))) {
+    return res.status(403).json({ error: 'Only a project Admin can add analyses' });
+  }
+  const key = String(req.body?.key || '').trim();
+  if (!isValidAnalysisKey(key)) return res.status(400).json({ error: 'key is required' });
+  try {
+    const result = await addProjectAnalysis(projectId, key, req.user.id);
+    if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    auditProjectAction(req, 'project.analysis.add', projectId, { details: { analysis_key: key } });
+    res.status(201).json({ ok: true, key });
+  } catch (error) {
+    console.error('addProjectAnalysis error:', error);
+    res.status(500).json({ error: error.message || 'Failed to add analysis' });
+  }
+}
+
+/** DELETE /projects/:id/analyses/:key — remove a catalog analysis or hide a built-in (project Admin). */
+async function removeProjectAnalysisHandler(req, res) {
+  const projectId = await resolveProjectId(req.params.id);
+  if (!projectId) return res.status(404).json({ error: 'Project not found' });
+  if (!(await canManageProject(projectId, req.user))) {
+    return res.status(403).json({ error: 'Only a project Admin can remove analyses' });
+  }
+  const key = String(req.params.key || '').trim();
+  if (!isValidAnalysisKey(key)) return res.status(400).json({ error: 'Invalid analysis key' });
+  try {
+    const result = await removeProjectAnalysis(projectId, key, req.user.id);
+    if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    auditProjectAction(req, 'project.analysis.remove', projectId, { details: { analysis_key: key } });
+    res.json({ ok: true, key });
+  } catch (error) {
+    console.error('removeProjectAnalysis error:', error);
+    res.status(500).json({ error: error.message || 'Failed to remove analysis' });
+  }
+}
+
+function publicApiBase(req) {
+  const configured = String(process.env.API_PUBLIC_URL || process.env.API_URL || '').trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  return `${req.protocol}://${req.get('host')}`;
+}
+
+/**
+ * GET /projects/:id/analyses/:key/notebook?dataset_id= — a Python notebook that calls this API
+ * with the user's own W4H_API_KEY from the environment (ADR-032 §5). Any project participant.
+ */
+async function exportProjectAnalysisNotebook(req, res) {
+  const projectId = await resolveProjectId(req.params.id);
+  if (!projectId) return res.status(404).json({ error: 'Project not found' });
+  if (!(await canReadProject(projectId, req.user))) {
+    return res.status(403).json({ error: 'Unauthorized' });
+  }
+  const key = String(req.params.key || '').trim();
+  if (!isValidAnalysisKey(key)) return res.status(400).json({ error: 'Invalid analysis key' });
+  try {
+    const datasetId = await linkedDatasetParam(projectId, req.query.dataset_id);
+    if (!datasetId) return res.status(400).json({ error: 'dataset_id of a dataset linked to this project is required' });
+    const { items, available } = await listProjectAnalyses(projectId, datasetId);
+    const item = items.find((i) => i.key === key) || available.find((i) => i.key === key);
+    if (!item) return res.status(404).json({ error: 'Analysis not found' });
+    const notebook = buildAnalysisNotebook({ item, projectId, datasetId, apiBase: publicApiBase(req) });
+    auditProjectAction(req, 'project.analysis.notebook_export', projectId, {
+      details: { analysis_key: key, dataset_id: datasetId, contribution_version: item.version || null },
+    });
+    const fileName = `${key.replace(/^builtin:/, '').replace(/[^a-z0-9_-]+/gi, '-')}.ipynb`;
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.type('application/x-ipynb+json').send(JSON.stringify(notebook, null, 1));
+  } catch (error) {
+    console.error('exportProjectAnalysisNotebook error:', error);
+    res.status(500).json({ error: error.message || 'Failed to build notebook' });
   }
 }
 
