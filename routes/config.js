@@ -9,11 +9,20 @@ import pkg from 'pg';
 const { Pool } = pkg;
 import db, { tableExists, USERS_TABLE_NAME, query } from '../db.js';
 import * as auth from '../auth.js';
-import { initializeDatabase, createInitialAdmin, hasAnyUsers } from '../lib/db-init.js';
+import bcrypt from 'bcrypt';
+import { initializeDatabase, createInitialAdmin, hasAnyUsers, insertUser } from '../lib/db-init.js';
+import { validatePassword } from '../lib/utils/password-validator.js';
+import { issueApiKeyForUser } from '../lib/utils/apiKeys.js';
+import { USER_ROLES } from '../lib/utils/user.js';
+import { isPilot, isInstallOwner, requireMailAdmin } from '../lib/install.js';
+import { TEST_TASKS, currentSession, startSession, endSession } from '../lib/test-sessions.js';
+import { insertTeamWithAdmin } from './teams.js';
+import { buildUserSessionInfo } from './users.js';
 import { getMailerConfig, isMailerConfigured, sendMail } from '../lib/mailer.js';
 import { normalizeClientUsageEvent, recordUsageEventSafe } from '../lib/utils/usage.js';
 import { writeAuditLog, writeAuditLogSafe } from '../lib/utils/audit.js';
 import { envFilePath, envExamplePath } from '../lib/env-path.js';
+import { buildUsageExport, clampDays, clampWindowEnd, toCsv } from '../lib/usage-export.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -62,13 +71,30 @@ function applyValuesToTemplate(templateContent, mergedValues, templateKeys) {
     if (!Object.prototype.hasOwnProperty.call(mergedValues, key)) continue;
     const value = mergedValues[key] ?? '';
     const lineRe = new RegExp(`^${key}=.*$`, 'm');
-    out = out.replace(lineRe, `${key}=${value}`);
+    // Replacer function: a `$` in the value must not act as a replacement pattern.
+    out = out.replace(lineRe, () => `${key}=${value}`);
   }
 
   return out;
 }
 
-async function writeEnvValues(keyValues) {
+// One write at a time: each call reads `.env`, merges and writes it back, so overlapping
+// calls would drop each other's keys on disk.
+let envWriteQueue = Promise.resolve();
+function writeEnvValues(keyValues) {
+  const run = envWriteQueue.then(() => writeEnvValuesNow(keyValues));
+  envWriteQueue = run.catch(() => {});
+  return run;
+}
+
+function envQuote(value) {
+  const v = String(value ?? '');
+  if (!/[#'"`\s\\]/.test(v)) return v;
+  const q = ["'", '`', '"'].find((c) => !v.includes(c));
+  return q ? `${q}${v}${q}` : v;
+}
+
+async function writeEnvValuesNow(keyValues) {
   if (!(await fs.pathExists(ENV_EXAMPLE_PATH))) {
     throw new Error(`Missing ${path.basename(ENV_EXAMPLE_PATH)} — cannot preserve formatting`);
   }
@@ -80,24 +106,38 @@ async function writeEnvValues(keyValues) {
     ? parseEnvValues(await fs.readFile(ENV_PATH, 'utf8'))
     : {};
 
-  const mergedValues = { ...existingValues, ...keyValues };
+  // Existing values pass through as written; new ones are quoted when dotenv would cut them
+  // (`#` starts a comment in an unquoted value, e.g. a database password).
+  const quotedNew = Object.fromEntries(Object.entries(keyValues).map(([k, v]) => [k, envQuote(v)]));
+  const mergedValues = { ...existingValues, ...quotedNew };
 
   // Rewrite `.env` from `.env.example` to guarantee stable ordering/comments
   let out = applyValuesToTemplate(template, mergedValues, templateKeys);
 
   // If callers pass keys not present in the template, append them.
-  const missingKeys = Object.keys(keyValues).filter(k => !templateKeys.includes(k));
+  // Keys already in `.env` but not in the template are kept too, not dropped.
+  const missingKeys = Object.keys(mergedValues).filter(k => !templateKeys.includes(k));
   if (missingKeys.length) {
-    const extra = missingKeys.map(k => `${k}=${keyValues[k] ?? ''}`).join('\n');
+    const extra = missingKeys.map(k => `${k}=${mergedValues[k]}`).join('\n');
     out = out.trimEnd() + `\n${extra}\n`;
   }
 
-  await fs.writeFile(ENV_PATH, out.trimEnd() + '\n');
+  // Holds DB_PASSWORD / TOKEN_SECRET: owner-only. Write a temp file and rename it over `.env`,
+  // so a failed or interrupted write never leaves `.env` empty or half written.
+  const tmp = `${ENV_PATH}.tmp`;
+  await fs.writeFile(tmp, out.trimEnd() + '\n', { mode: 0o600 });
+  await fs.chmod(tmp, 0o600);
+  await fs.rename(tmp, ENV_PATH);
 
   // Keep runtime env in sync for keys we just changed
   Object.keys(keyValues).forEach((key) => {
     process.env[key] = String(keyValues[key] ?? '');
   });
+}
+
+/** Message for a failed `.env` save (e.g. EACCES on a root-owned Docker volume). */
+function envSaveError(error) {
+  return `Settings could not be saved to ${ENV_PATH}: ${error.code || error.message}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -110,16 +150,24 @@ router.get('/team-home', auth.authenticate, auth.requireTeamAdmin, getTeamHome);
 router.get('/usage', auth.authenticate, auth.requirePlatformAdmin, getUsage);
 router.get('/api-usage', auth.authenticate, auth.requirePlatformAdmin, getUsage); // legacy alias
 router.post('/client-usage', auth.authenticate, postClientUsage);
+// ADR-031 §7 pseudonymous export: Super admin = platform, Admin = their teams (requireUsageExportScope).
+router.get('/usage-export', auth.authenticate, requireUsageExportScope, getUsageExport);
+router.post('/usage-export/send', auth.authenticate, requireUsageExportScope, postUsageExportSend);
 router.post('/report-issue', auth.authenticate, postReportIssue);
 router.get('/audit-log', auth.authenticate, getAuditLog);
 router.get('/database-settings', auth.authenticate, auth.requirePlatformAdmin, getDatabaseSettings);
-router.get('/mailer-settings', auth.authenticate, auth.requirePlatformAdmin, getMailerSettings);
-router.post('/mailer-settings', auth.authenticate, auth.requirePlatformAdmin, postMailerSettings);
-router.post('/mailer-test', auth.authenticate, auth.requirePlatformAdmin, postMailerTest);
+router.get('/mailer-settings', auth.authenticate, requireMailAdmin, getMailerSettings);
+router.post('/mailer-settings', auth.authenticate, requireMailAdmin, postMailerSettings);
+router.post('/mailer-test', auth.authenticate, requireMailAdmin, postMailerTest);
 router.get('/app-settings', auth.authenticate, auth.requirePlatformAdmin, getAppSettings);
 router.post('/app-settings', auth.authenticate, auth.requirePlatformAdmin, postAppSettings);
 router.post('/init-database', postInitDatabase);
 router.post('/admin-setup', postAdminSetup);
+router.post('/init-builtin', postInitBuiltin);
+// Timed test sessions (ADR-031 §8): any signed-in person on a pilot install.
+router.get('/test-sessions', auth.authenticate, pilotOnly, getTestSession);
+router.post('/test-sessions/start', auth.authenticate, pilotOnly, postTestStart);
+router.post('/test-sessions/end', auth.authenticate, pilotOnly, postTestEnd);
 router.get('/test', auth.authenticate, auth.requirePlatformAdmin, getTest);
 router.post('/reset', auth.authenticate, auth.requirePlatformAdmin, postReset);
 
@@ -128,6 +176,35 @@ export default router;
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
+
+// Override only for tests outside Docker; the kit mounts the secret at the default path.
+const BUILTIN_PG_PASSWORD_FILE = process.env.W4H_BUILTIN_DB_PASSWORD_FILE || '/run/secrets/pg_password';
+const BUILTIN_SUPER_ADMIN_EMAIL = 'superadmin@w4h.local';
+const SAMPLE_NOTEBOOK = 'import_fitbit_csv.ipynb';
+const PACKAGE_VERSION = fs.readJsonSync(path.join(__dirname, '../package.json')).version;
+
+/** W4H version for recovery records and usage exports: package version + build commit. */
+export function appVersion() {
+  const commit = String(process.env.GIT_COMMIT || '').trim();
+  return commit && commit !== 'unknown' ? `${PACKAGE_VERSION}+${commit.slice(0, 7)}` : PACKAGE_VERSION;
+}
+
+/** ADR-031: the Docker kit mounts the generated Postgres password and names the `db` host. */
+function builtinAvailable() {
+  return !!process.env.W4H_BUILTIN_DB_HOST && fs.existsSync(BUILTIN_PG_PASSWORD_FILE);
+}
+
+/** Install facts the setup wizard and login screen gate on (ADR-031). */
+function installFlags() {
+  return {
+    builtin_available: builtinAvailable(),
+    db_mode: process.env.W4H_DB_MODE || null,
+    install_type: isPilot() ? 'pilot' : 'external',
+    mail_configured: isMailerConfigured(),
+    // Usage "Send to W4H team" needs mail and a TELEMETRY_TO mailbox; the address itself stays server-side.
+    telemetry_configured: isMailerConfigured() && !!String(process.env.TELEMETRY_TO || '').trim(),
+  };
+}
 
 /** GET /config/status — Check if database is configured. */
 async function getStatus(req, res) {
@@ -147,19 +224,19 @@ async function getStatus(req, res) {
   };
 
   if (!envConfigured) {
-    return res.json({ configured: false, requiresAdminSetup: false, details });
+    return res.json({ configured: false, requiresAdminSetup: false, details, ...installFlags() });
   }
 
   // Env vars are set — verify the DB is actually reachable and schema is initialized
   try {
     const initialized = await tableExists(USERS_TABLE_NAME);
     if (!initialized) {
-      return res.json({ configured: false, requiresAdminSetup: false, details });
+      return res.json({ configured: false, requiresAdminSetup: false, details, ...installFlags() });
     }
     const requiresAdminSetup = !(await hasAnyUsers());
-    return res.json({ configured: true, requiresAdminSetup, details });
+    return res.json({ configured: true, requiresAdminSetup, details, ...installFlags() });
   } catch {
-    return res.json({ configured: false, requiresAdminSetup: false, details });
+    return res.json({ configured: false, requiresAdminSetup: false, details, ...installFlags() });
   }
 }
 
@@ -555,6 +632,138 @@ async function postClientUsage(req, res) {
   }
 }
 
+/** Random per-install id for export pseudonyms; created once and kept in `.env`. */
+async function getInstallId() {
+  if (process.env.W4H_INSTALL_ID) return process.env.W4H_INSTALL_ID;
+  const id = crypto.randomUUID();
+  await writeEnvValues({ W4H_INSTALL_ID: id });
+  return id;
+}
+
+/**
+ * ADR-031 §7 scope: Super admin = whole platform; Admin (team_admin on >= 1 team) = events by
+ * members of the teams they administer (themselves included). Sets req.usageScope; else 403.
+ */
+async function requireUsageExportScope(req, res, next) {
+  try {
+    if (isSuperAdmin(req.user?.role)) {
+      req.usageScope = { scope: 'platform', teamIds: undefined };
+      return next();
+    }
+    const r = await query(
+      `SELECT team_id FROM w4h.team_members WHERE user_id = $1 AND role = 'team_admin'`,
+      [req.user?.id]
+    );
+    if (!r.rows.length) {
+      return res.status(403).json({ success: false, error: 'Access denied. Team admin privileges required.' });
+    }
+    req.usageScope = { scope: 'teams', teamIds: r.rows.map((row) => row.team_id) };
+    return next();
+  } catch (error) {
+    console.error('requireUsageExportScope error:', error);
+    return res.status(500).json({ error: 'Failed to check export access' });
+  }
+}
+
+async function usageExportFile({ days: daysInput, format: formatInput, windowEnd }, { teamIds }) {
+  const days = clampDays(daysInput);
+  const format = formatInput === 'csv' ? 'csv' : 'json';
+  const installId = await getInstallId();
+  const { meta, columns, rows } = await buildUsageExport({
+    days,
+    end: clampWindowEnd(windowEnd),
+    installId,
+    version: appVersion(),
+    dbMode: process.env.W4H_DB_MODE || null,
+    tokenSecret: process.env.TOKEN_SECRET,
+    teamIds,
+  });
+  const date = new Date().toISOString().slice(0, 10);
+  return {
+    format,
+    meta,
+    filename: `w4h-usage-${installId.slice(0, 8)}-${date}.${format}`,
+    contentType: format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json',
+    body: format === 'csv' ? toCsv(meta, rows) : JSON.stringify({ meta, columns, rows }, null, 2),
+  };
+}
+
+const exportAuditDetails = (file) => ({
+  row_count: file.meta.row_count,
+  scope: file.meta.scope,
+  window: file.meta.window,
+  format: file.format,
+});
+
+/** GET /config/usage-export?days=N&format=csv|json&window_end=ISO — pseudonymous usage download (ADR-031 §7). */
+async function getUsageExport(req, res) {
+  try {
+    const file = await usageExportFile(
+      { days: req.query.days, format: req.query.format, windowEnd: req.query.window_end },
+      req.usageScope
+    );
+    writeAuditLogSafe(req, { action: 'usage.exported', resourceType: 'usage_events', details: exportAuditDetails(file) });
+    res.set('Content-Type', file.contentType);
+    res.set('Content-Disposition', `attachment; filename="${file.filename}"`);
+    res.send(file.body);
+  } catch (error) {
+    if (error.status === 400) return res.status(400).json({ error: error.message });
+    console.error('getUsageExport error:', error);
+    res.status(500).json({ error: error.message || 'Failed to export usage' });
+  }
+}
+
+/**
+ * POST /config/usage-export/send { days, format: csv|json, window_end, expected_row_count? } — email
+ * the export to TELEMETRY_TO. ADR-031 §7: the person previews exactly what is sent, so window_end
+ * (the preview's meta.window.to) is required, and expected_row_count (the preview's meta.row_count)
+ * refuses with 409 when the rows changed since the preview (members joined or left the team).
+ */
+async function postUsageExportSend(req, res) {
+  const to = String(process.env.TELEMETRY_TO || '').trim();
+  if (!isMailerConfigured() || !to) {
+    return res.status(503).json({
+      error: !to
+        ? 'Sending usage is not set up on this installation (TELEMETRY_TO is empty)'
+        : 'Set up email in Settings to send usage data',
+    });
+  }
+  if (!req.body?.window_end) {
+    return res.status(400).json({ error: 'window_end is required: preview the export first and send its meta.window.to' });
+  }
+  try {
+    const file = await usageExportFile(
+      { days: req.body.days, format: req.body.format, windowEnd: req.body.window_end },
+      req.usageScope
+    );
+    const { meta } = file;
+    const expected = req.body.expected_row_count;
+    if (expected != null && Number(expected) !== meta.row_count) {
+      return res.status(409).json({ error: 'The usage data changed since the preview. Preview again before sending.' });
+    }
+    await sendMail({
+      to,
+      subject: `[W4H usage] ${meta.install_id.slice(0, 8)} ${meta.scope} ${meta.window.from.slice(0, 10)}..${meta.window.to.slice(0, 10)}`,
+      text: [
+        'Pseudonymous W4H usage export (ADR-031).',
+        `install_id: ${meta.install_id}`,
+        `version: ${meta.version}`,
+        `db_mode: ${meta.db_mode || ''}`,
+        `scope: ${meta.scope}`,
+        `window: ${meta.window.from} .. ${meta.window.to} (${meta.window.days} days)`,
+        `rows: ${meta.row_count}`,
+      ].join('\n'),
+      attachments: [{ filename: file.filename, content: file.body, contentType: file.contentType }],
+    });
+    writeAuditLogSafe(req, { action: 'usage.sent', resourceType: 'usage_events', details: exportAuditDetails(file) });
+    res.json({ success: true, row_count: meta.row_count, format: file.format });
+  } catch (error) {
+    if (error.status === 400) return res.status(400).json({ error: error.message });
+    console.error('postUsageExportSend error:', error);
+    res.status(500).json({ error: error.message || 'Failed to send usage' });
+  }
+}
+
 /**
  * POST /config/report-issue — unprompted feedback emailed to HELP_EMAIL (or SMTP from).
  * Body: { subject, message, page_url? }
@@ -663,7 +872,7 @@ async function getUsage(req, res) {
           (SELECT COUNT(DISTINCT user_id)::int FROM w4h.usage_events
             WHERE timestamp > now() - ($1 || ' days')::interval
               AND user_id IS NOT NULL
-              AND event_type = 'api.request') AS unique_users_api,
+              AND event_type = 'api.request' AND COALESCE(metadata->>'auth_method', 'api_key') = 'api_key') AS unique_users_api,
           (SELECT COUNT(DISTINCT user_id)::int FROM w4h.usage_events
             WHERE timestamp > now() - ($1 || ' days')::interval
               AND user_id IS NOT NULL
@@ -686,19 +895,19 @@ async function getUsage(req, res) {
           (SELECT COALESCE(AVG(duration_ms), 0)::int FROM w4h.usage_events
             WHERE timestamp > now() - ($1 || ' days')::interval
               AND duration_ms IS NOT NULL
-              AND event_type = 'api.request') AS avg_duration_ms,
+              AND event_type = 'api.request' AND COALESCE(metadata->>'auth_method', 'api_key') = 'api_key') AS avg_duration_ms,
           (SELECT COALESCE(
               PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms), 0
             )::int FROM w4h.usage_events
             WHERE timestamp > now() - ($1 || ' days')::interval
               AND duration_ms IS NOT NULL
-              AND event_type = 'api.request') AS duration_p50_ms,
+              AND event_type = 'api.request' AND COALESCE(metadata->>'auth_method', 'api_key') = 'api_key') AS duration_p50_ms,
           (SELECT COALESCE(
               PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms), 0
             )::int FROM w4h.usage_events
             WHERE timestamp > now() - ($1 || ' days')::interval
               AND duration_ms IS NOT NULL
-              AND event_type = 'api.request') AS duration_p95_ms
+              AND event_type = 'api.request' AND COALESCE(metadata->>'auth_method', 'api_key') = 'api_key') AS duration_p95_ms
         `,
         [daysParam]
       ),
@@ -764,7 +973,7 @@ async function getUsage(req, res) {
           COUNT(*)::int AS total
         FROM w4h.usage_events
         WHERE timestamp > now() - ($1 || ' days')::interval
-          AND event_type = 'api.request'
+          AND event_type = 'api.request' AND COALESCE(metadata->>'auth_method', 'api_key') = 'api_key'
         `,
         [daysParam]
       ),
@@ -1351,10 +1560,6 @@ function getDatabaseSettings(req, res) {
 
 /** GET /config/mailer-settings — Get current SMTP settings (without password). */
 function getMailerSettings(req, res) {
-  if (!isAdmin(req.user)) {
-    return res.status(403).json({ error: 'Unauthorized' });
-  }
-
   const cfg = getMailerConfig();
   res.json({
     host: cfg.host,
@@ -1370,10 +1575,6 @@ function getMailerSettings(req, res) {
 
 /** POST /config/mailer-settings — Save SMTP settings to .env. Admin only. */
 async function postMailerSettings(req, res) {
-  if (!isAdmin(req.user)) {
-    return res.status(403).json({ error: 'Unauthorized' });
-  }
-
   const host = String(req.body?.host || '').trim();
   const port = String(req.body?.port || '').trim();
   const secure = !!req.body?.secure;
@@ -1412,7 +1613,7 @@ async function postMailerSettings(req, res) {
   } catch (error) {
     return res.status(500).json({
       success: false,
-      error: 'Failed to save SMTP settings',
+      error: error.code ? envSaveError(error) : 'Failed to save SMTP settings',
       details: error.message
     });
   }
@@ -1423,10 +1624,6 @@ async function postMailerSettings(req, res) {
  *  Omitted password falls back to the saved SMTP_PASS.
  */
 async function postMailerTest(req, res) {
-  if (!isAdmin(req.user)) {
-    return res.status(403).json({ error: 'Unauthorized' });
-  }
-
   const to = String(req.body?.to || '').trim();
   if (!to) {
     return res.status(400).json({ success: false, error: 'Test recipient email is required' });
@@ -1494,7 +1691,7 @@ async function postAppSettings(req, res) {
     await writeEnvValues({ HELP_EMAIL: helpEmail, USAGE_TRACKING: usageTracking ? 'true' : 'false' });
     return res.json({ success: true, message: 'App settings saved.' });
   } catch (error) {
-    return res.status(500).json({ success: false, error: 'Failed to save app settings.', details: error.message });
+    return res.status(500).json({ success: false, error: error.code ? envSaveError(error) : 'Failed to save app settings.', details: error.message });
   }
 }
 
@@ -1504,6 +1701,25 @@ async function postAppSettings(req, res) {
  * Body: { host, port, database, user, password }
  */
 async function postInitDatabase(req, res) {
+  // The pilot package always uses its own database (ADR-031 §1).
+  if (isPilot()) return res.status(403).json({ success: false, error: 'This installation uses its built-in database' });
+  // Public only during first run: once the current database has users, an anonymous
+  // caller must not be able to re-point the API. Fail closed if that DB is unreachable;
+  // the operator then edits `.env` directly.
+  if (db.isConfigured()) {
+    try {
+      if ((await tableExists(USERS_TABLE_NAME)) && (await hasAnyUsers())) {
+        return res.status(409).json({ success: false, error: 'This installation is already set up' });
+      }
+    } catch (error) {
+      return res.status(503).json({
+        success: false,
+        error: `The configured database is not reachable. Fix the DB_* settings in ${ENV_PATH} and restart.`,
+        details: error.message,
+      });
+    }
+  }
+
   const { host, port, database, user, password } = req.body;
   const effectivePassword = password || process.env.DB_PASSWORD;
 
@@ -1615,10 +1831,9 @@ async function postInitDatabase(req, res) {
       await testPool.end();
     }
 
-    // Generate TOKEN_SECRET if it doesn't exist
-    if (!process.env.TOKEN_SECRET) {
-      process.env.TOKEN_SECRET = crypto.randomBytes(64).toString('hex');
-    }
+    // Generate TOKEN_SECRET if it doesn't exist. process.env is synced by
+    // writeEnvValues only after the file write succeeds.
+    const tokenSecret = process.env.TOKEN_SECRET || crypto.randomBytes(64).toString('hex');
 
     // Update or add database config
     const dbConfig = {
@@ -1627,11 +1842,21 @@ async function postInitDatabase(req, res) {
       DB_DATABASE: database,
       DB_USER: user,
       DB_PASSWORD: effectivePassword,
-      TOKEN_SECRET: process.env.TOKEN_SECRET
+      TOKEN_SECRET: tokenSecret,
+      W4H_DB_MODE: 'external'
     };
 
     // Connection successful — update `.env` in a stable, template-driven way
-    await writeEnvValues(dbConfig);
+    try {
+      await writeEnvValues(dbConfig);
+    } catch (envError) {
+      return res.status(500).json({
+        success: false,
+        error: `Database reachable but settings could not be saved to ${ENV_PATH}: ${envError.code || envError.message}`,
+        details: envError.message,
+        code: envError.code
+      });
+    }
 
     // Reset the database pool with new credentials
     await db.resetPool();
@@ -1701,8 +1926,275 @@ async function postInitDatabase(req, res) {
   }
 }
 
+/**
+ * POST /config/init-builtin — ADR-031 §4 single-user bootstrap on the built-in database.
+ * Body: { name, email, password, load_samples }. Public only while no user exists.
+ * Creates, in one transaction: a Super admin with a random password, the person's account,
+ * and their team with them as Admin. Returns the recovery record ONCE; never logged.
+ */
+async function postInitBuiltin(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const started = Date.now();
+  const name = String(req.body?.name || '').trim();
+  // Stored as typed, like admin-setup: POST /users/login matches the email exactly.
+  const email = String(req.body?.email || '').trim();
+  const password = String(req.body?.password || '');
+  const loadSamples = !!req.body?.load_samples;
+
+  if (!builtinAvailable()) {
+    return res.status(400).json({ success: false, error: 'Built-in database is not available on this installation' });
+  }
+  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ success: false, error: 'name and a valid email are required' });
+  }
+  if (email.toLowerCase() === BUILTIN_SUPER_ADMIN_EMAIL) {
+    return res.status(400).json({ success: false, error: 'That email is reserved' });
+  }
+  const passwordCheck = validatePassword(password);
+  if (!passwordCheck.valid) {
+    return res.status(400).json({ success: false, error: passwordCheck.message });
+  }
+
+  // One bootstrap at a time per process (TOKEN_SECRET / .env must not race).
+  if (initBuiltinRunning) {
+    return res.status(409).json({ success: false, error: 'Setup is already in progress' });
+  }
+  initBuiltinRunning = true;
+  try {
+    return await runInitBuiltin(req, res, { started, name, email, password, loadSamples });
+  } finally {
+    initBuiltinRunning = false;
+  }
+}
+
+let initBuiltinRunning = false;
+
+async function runInitBuiltin(req, res, { started, name, email, password, loadSamples }) {
+  const wasConfigured = db.isConfigured();
+  // Refuse once any user exists (same rule as /config/admin-setup). Fail closed: a
+  // configured but unreachable database must not let an anonymous caller re-point it.
+  if (db.isConfigured()) {
+    try {
+      if ((await tableExists(USERS_TABLE_NAME)) && (await hasAnyUsers())) {
+        return res.status(409).json({ success: false, error: 'This installation is already set up' });
+      }
+    } catch (error) {
+      return res.status(503).json({ success: false, error: 'The configured database is not reachable', details: error.message });
+    }
+  }
+
+  let dbPassword;
+  try {
+    dbPassword = (await fs.readFile(BUILTIN_PG_PASSWORD_FILE, 'utf8')).trim();
+  } catch (error) {
+    return res.status(500).json({ success: false, error: 'Cannot read the built-in database password', code: error.code });
+  }
+
+  const dbConfig = {
+    DB_HOST: process.env.W4H_BUILTIN_DB_HOST,
+    DB_PORT: '5432',
+    DB_DATABASE: 'w4h',
+    DB_USER: 'w4h',
+    DB_PASSWORD: dbPassword,
+    TOKEN_SECRET: process.env.TOKEN_SECRET || crypto.randomBytes(64).toString('hex'),
+    W4H_DB_MODE: 'builtin',
+  };
+  // Fail early if `.env` can't be saved: it is written only after the accounts commit.
+  try {
+    // writeEnvValues writes a temp file and renames it: the folder must be writable.
+    await fs.access(path.dirname(ENV_PATH), fs.constants.W_OK);
+  } catch (error) {
+    return res.status(500).json({ success: false, error: envSaveError(error), code: error.code });
+  }
+
+  // Probe with its own short-lived pool before touching process.env or the shared pool, so an
+  // unreachable host fails this request in 10 s and releases the setup lock.
+  const probe = new Pool({
+    host: dbConfig.DB_HOST,
+    port: Number(dbConfig.DB_PORT),
+    database: dbConfig.DB_DATABASE,
+    user: dbConfig.DB_USER,
+    password: dbPassword,
+    connectionTimeoutMillis: 10000,
+  });
+  try {
+    await probe.query('SELECT 1');
+  } catch (error) {
+    // 28P01: the w4h_pgdata volume was created by an earlier install with another
+    // secrets/pg_password (e.g. the kit folder was deleted and unzipped again). Retrying never helps.
+    if (error.code === '28P01') {
+      return res.status(500).json({
+        success: false,
+        error: 'The built-in database belongs to an earlier W4H install on this computer (its password is not '
+          + 'this folder\'s secrets/pg_password). Put back that install\'s secrets/ and data/ folders.',
+        details: error.message,
+      });
+    }
+    return res.status(503).json({ success: false, error: 'The built-in database is not reachable yet. Wait a moment and try again.', details: error.message });
+  } finally {
+    await probe.end().catch(() => {});
+  }
+
+  // Connect with the built-in settings in memory only. `.env` stays untouched until the
+  // schema and accounts exist, so a failed attempt leaves the previous config intact.
+  // Swapping process.env affects every request in this process; safe only because this
+  // runs before any user exists (guarded above + setup lock). Don't reuse on a live install.
+  const previousEnv = Object.fromEntries(Object.keys(dbConfig).map((k) => [k, process.env[k]]));
+  const restoreEnv = async () => {
+    for (const [k, v] of Object.entries(previousEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await db.resetPool().catch(() => {});
+  };
+  let committed = false;
+
+  try {
+    Object.assign(process.env, dbConfig);
+    await db.resetPool();
+    const initResult = await initializeDatabase();
+    if (!initResult.success) {
+      await restoreEnv();
+      return res.status(500).json({ success: false, error: 'Database schema initialization failed', details: initResult.error });
+    }
+
+    const superAdminPassword = crypto.randomBytes(18).toString('base64url');
+    const rounds = +process.env.BCRYPT_ROUNDS || 12;
+    const client = await db.getPool().connect();
+    let superAdminId;
+    let personId;
+    let team;
+    let alreadySetUp = false;
+    try {
+      await client.query('BEGIN');
+      await client.query(`LOCK TABLE w4h.users IN EXCLUSIVE MODE`);
+      const count = await client.query(`SELECT COUNT(*)::int AS n FROM w4h.users`);
+      if (count.rows[0].n > 0) {
+        await client.query('ROLLBACK');
+        alreadySetUp = true;
+      } else {
+        const run = client.query.bind(client);
+        superAdminId = await insertUser(run, {
+          name: 'Super admin',
+          email: BUILTIN_SUPER_ADMIN_EMAIL,
+          hash: bcrypt.hashSync(superAdminPassword, rounds),
+          role: USER_ROLES.SUPER_ADMIN,
+        });
+        personId = await insertUser(run, {
+          name,
+          email,
+          hash: bcrypt.hashSync(password, rounds),
+          role: USER_ROLES.PROJECT_USER,
+        });
+        team = await insertTeamWithAdmin(run, { name: `${name}'s team`, userId: personId });
+        await run(
+          `INSERT INTO w4h.install_settings (key, value) VALUES ('install_owner', $1)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [String(personId)]
+        );
+        await client.query('COMMIT');
+        committed = true;
+      }
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+    if (alreadySetUp) {
+      if (wasConfigured) {
+        await restoreEnv();
+        return res.status(409).json({ success: false, error: 'This installation is already set up' });
+      }
+      // The built-in DB already holds the accounts but the API had no DB settings: an
+      // earlier setup committed and then failed to save `.env`, and the API restarted.
+      // Re-save the built-in settings (same DB, nothing created or revealed) so sign-in works.
+      const warnings = [];
+      if (!previousEnv.TOKEN_SECRET) {
+        warnings.push('A new TOKEN_SECRET was saved: existing API keys must be re-issued (Profile, API keys)');
+      }
+      try {
+        await writeEnvValues(dbConfig);
+      } catch (error) {
+        warnings.push(`${envSaveError(error)}. Sign-in works now, but the API will lose its database settings on restart`);
+        console.error('init-builtin (self-heal): saving settings failed:', error);
+      }
+      return res.status(409).json({
+        success: false,
+        error: 'This installation is already set up. Sign in.',
+        ...(warnings.length ? { warning: warnings.join('. ') } : {}),
+      });
+    }
+
+    // Persist the built-in settings now that the install is real. On failure the API keeps
+    // running on the in-memory settings; the recovery record is still returned.
+    let envWarning = null;
+    try {
+      await writeEnvValues(dbConfig);
+    } catch (error) {
+      envWarning = `${envSaveError(error)}. Setup worked, but the API will lose its database settings on restart.`;
+      console.error('init-builtin:', envWarning);
+    }
+
+    // D-16a: personal API keys, best-effort like createInitialAdmin.
+    for (const id of [superAdminId, personId]) {
+      try {
+        await issueApiKeyForUser(id);
+      } catch (err) {
+        console.error('init-builtin: auto-issue API key failed:', err.message);
+      }
+    }
+
+    // Accounts are committed: from here on never fail without returning the recovery
+    // record, or the random Super admin password is lost.
+    let session = null;
+    try {
+      session = await buildUserSessionInfo({ id: personId, name, email, role: USER_ROLES.PROJECT_USER });
+      session.firstTimeLogin = true; // same as /config/admin-setup (A2)
+      session.token = auth.sign(session);
+    } catch (err) {
+      console.error('init-builtin: session build failed (person can sign in normally):', err.message);
+    }
+
+    writeAuditLogSafe(req, {
+      userId: personId,
+      action: 'platform.bootstrap.single_user',
+      resourceType: 'user',
+      resourceId: String(personId),
+      details: { team_id: team.id, super_admin_id: superAdminId, load_samples: loadSamples },
+    });
+    recordUsageEventSafe({
+      userId: personId,
+      eventType: 'setup.complete',
+      durationMs: Date.now() - started,
+      metadata: { method: 'POST', route: '/config/init-builtin', status: 200 },
+    });
+
+    return res.status(200).json({
+      success: true,
+      recovery: {
+        super_admin_email: BUILTIN_SUPER_ADMIN_EMAIL,
+        super_admin_password: superAdminPassword,
+        db_user: dbConfig.DB_USER,
+        db_password: dbPassword,
+        version: appVersion(),
+        created_at: new Date().toISOString(),
+      },
+      session,
+      samples: loadSamples ? { requested: true, notebook: SAMPLE_NOTEBOOK } : { requested: false },
+      ...(envWarning ? { warning: envWarning } : {}),
+    });
+  } catch (error) {
+    if (!committed) await restoreEnv();
+    // Never echo the request body: it holds the person's password.
+    console.error('init-builtin error:', error.message);
+    return res.status(500).json({ success: false, error: 'Built-in setup failed', details: error.message });
+  }
+}
+
 /** POST /config/admin-setup — Create initial admin account. Public only when no users exist yet. */
 async function postAdminSetup(req, res) {
+  if (isPilot()) return res.status(403).json({ success: false, error: 'Use the first-run screen on this installation' });
   const { email, password, name } = req.body;
 
   if (!email || !password) {
@@ -1863,5 +2355,40 @@ async function postReset(req, res) {
       error: 'Failed to reset pool',
       details: error.message
     });
+  }
+}
+
+function pilotOnly(req, res, next) {
+  if (!isPilot()) return res.status(404).json({ error: 'Not available on this installation' });
+  return next();
+}
+
+async function getTestSession(req, res) {
+  try {
+    res.json({
+      tasks: TEST_TASKS,
+      session: await currentSession(req.user.id),
+      install_owner: await isInstallOwner(req.user),
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+}
+
+async function postTestStart(req, res) {
+  try {
+    const r = await startSession(req.user.id, String(req.body?.task_key || ''));
+    return r.ok ? res.status(201).json(r) : res.status(r.status).json({ error: r.error });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+}
+
+async function postTestEnd(req, res) {
+  try {
+    const r = await endSession(req.user.id, String(req.body?.reason || ''));
+    return r.ok ? res.json(r) : res.status(r.status).json({ error: r.error });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
   }
 }

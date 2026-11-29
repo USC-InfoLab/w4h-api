@@ -918,3 +918,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS uniq_access_requests_open_email
   WHERE status IN ('unverified', 'pending');
 CREATE INDEX IF NOT EXISTS idx_access_requests_status
   ON w4h.access_requests (status, created_at DESC);
+
+-- ---------------------------------------------------------------------------
+-- Pilot installs (ADR-031): install facts and timed test sessions
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS w4h.install_settings (
+  key text PRIMARY KEY,
+  value text NOT NULL
+);
+
+-- task_key comes from a fixed server-side list (lib/test-sessions.js), never free text.
+CREATE TABLE IF NOT EXISTS w4h.test_sessions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  task_key text NOT NULL,
+  started_at timestamptz NOT NULL DEFAULT now(),
+  ended_at timestamptz,
+  end_reason text CHECK (end_reason IN ('completed', 'abandoned', 'timed_out'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_test_sessions_open
+  ON w4h.test_sessions (user_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_test_sessions_started ON w4h.test_sessions (started_at);
