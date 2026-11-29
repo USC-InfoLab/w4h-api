@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { isSuperAdmin, canManageTeamAsync } from '../lib/utils/user.js';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import pkg from 'pg';
 const { Pool } = pkg;
 import db, { tableExists, USERS_TABLE_NAME, query } from '../db.js';
@@ -185,6 +186,7 @@ export default router;
 // Override only for tests outside Docker; the kit mounts the secret at the default path.
 const BUILTIN_PG_PASSWORD_FILE = process.env.W4H_BUILTIN_DB_PASSWORD_FILE || '/run/secrets/pg_password';
 const SUPER_ADMIN_PASSWORD_KEY = 'super_admin_password_enc';
+const GZIP_OVER_BYTES = 2 * 1024 * 1024;
 const BUILTIN_SUPER_ADMIN_EMAIL = 'superadmin@w4h.local';
 const SAMPLE_NOTEBOOK = 'import_fitbit_csv.ipynb';
 const PACKAGE_VERSION = fs.readJsonSync(path.join(__dirname, '../package.json')).version;
@@ -654,7 +656,9 @@ async function getInstallId() {
  */
 async function requireUsageExportScope(req, res, next) {
   try {
-    if (isSuperAdmin(req.user?.role)) {
+    // Super admin, and on a pilot install the person who installed it (their own computer):
+    // the whole installation.
+    if (isSuperAdmin(req.user?.role) || (isPilot() && (await isInstallOwner(req.user)))) {
       req.usageScope = { scope: 'platform', teamIds: undefined };
       return next();
     }
@@ -722,7 +726,7 @@ async function getUsageExport(req, res) {
 }
 
 /**
- * POST /config/usage-export/send { days, format: csv|json, window_end, expected_row_count? } — email
+ * POST /config/usage-export/send { format: csv|json, window_end, expected_row_count? } — email everything recorded up to window_end
  * the export to TELEMETRY_TO. ADR-031 §7: the person previews exactly what is sent, so window_end
  * (the preview's meta.window.to) is required, and expected_row_count (the preview's meta.row_count)
  * refuses with 409 when the rows changed since the preview (members joined or left the team).
@@ -740,28 +744,34 @@ async function postUsageExportSend(req, res) {
     return res.status(400).json({ error: 'window_end is required: preview the export first and send its meta.window.to' });
   }
   try {
+    // Sending always carries everything recorded up to the preview's end (the W4H team lines
+    // runs up with test times themselves); `days` in the body is ignored.
     const file = await usageExportFile(
-      { days: req.body.days, format: req.body.format, windowEnd: req.body.window_end },
+      { days: 'all', format: req.body.format, windowEnd: req.body.window_end },
       req.usageScope
     );
     const { meta } = file;
+    // Large histories are gzipped so the mail relay's size limit holds.
+    const attachment = Buffer.byteLength(file.body) > GZIP_OVER_BYTES
+      ? { filename: `${file.filename}.gz`, content: zlib.gzipSync(file.body), contentType: 'application/gzip' }
+      : { filename: file.filename, content: file.body, contentType: file.contentType };
     const expected = req.body.expected_row_count;
     if (expected != null && Number(expected) !== meta.row_count) {
       return res.status(409).json({ error: 'The usage data changed since the preview. Preview again before sending.' });
     }
     await sendMail({
       to,
-      subject: `[W4H usage] ${meta.install_id.slice(0, 8)} ${meta.scope} ${meta.window.from.slice(0, 10)}..${meta.window.to.slice(0, 10)}`,
+      subject: `[W4H usage] ${meta.install_id.slice(0, 8)} ${meta.scope} all..${meta.window.to.slice(0, 16)}Z`,
       text: [
         'Pseudonymous W4H usage export (ADR-031).',
         `install_id: ${meta.install_id}`,
         `version: ${meta.version}`,
         `db_mode: ${meta.db_mode || ''}`,
         `scope: ${meta.scope}`,
-        `window: ${meta.window.from} .. ${meta.window.to} (${meta.window.days} days)`,
+        `window: everything recorded up to ${meta.window.to}`,
         `rows: ${meta.row_count}`,
       ].join('\n'),
-      attachments: [{ filename: file.filename, content: file.body, contentType: file.contentType }],
+      attachments: [attachment],
     });
     writeAuditLogSafe(req, { action: 'usage.sent', resourceType: 'usage_events', details: exportAuditDetails(file) });
     res.json({ success: true, row_count: meta.row_count, format: file.format });
