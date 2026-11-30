@@ -27,6 +27,7 @@ Agent playbook for the **Wearables for Health (W4H) Toolkit** HTTP API: Node.js 
 | Contributions catalog | `/contributions/*` | `lib/contributions.js`; seed rows + `runnable` flags in `data/schema.sql` |
 | Cohort / chart analytics | `/datasets/:id/analytics/*` | `lib/cohort-analytics.js`, `lib/viz-queries.js` |
 | AI agent + Ask in SQL (ADR-034) | `POST /ai/chat` (app shell), `POST /projects/:id/queries`, `POST /projects/:id/queries/:qid/save-signal` | `lib/ai/agent.js`, `lib/ai/tools.js`, `lib/sql-scope.js`, `lib/derived-signals.js` |
+| Signal provenance + visibility (ADR-035) | `GET /datasets/:id/signals?project_id=`, `POST /projects/:id/datasets/:datasetId/signals/:signal/{validate,visibility,measure}`, `/contributions/measures` | `lib/signal-provenance.js` (every producer calls `recordProvenance`; listings pass a viewer; `syncProjectRole` revokes other projects' project-only tables) |
 
 Because the runner and SQL engine read sibling folders (`CONTRIBUTION_RUNNER_REPO_ROOT`, default `..`), in-app Run only works when contribution repos can live next to this checkout, and on a host with Python. The Docker image has no Python, so in-app Run of importers there is designed but not built (ADR-022, MVP D-31).
 

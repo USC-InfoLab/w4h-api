@@ -21,6 +21,8 @@ import {
   previewOrPinContributionVersion,
 } from '../lib/contributions-versions.js';
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
+import { query } from '../db.js';
+import { listMeasures, addMeasure, resolveMeasure, ProvenanceError } from '../lib/signal-provenance.js';
 import { acceptsFileUpload, fileInputForSlug } from '../lib/contribution-inputs.js';
 
 const router = express.Router();
@@ -63,6 +65,9 @@ router.put('/uploads/:uploadId/body', authenticateJwtOrApiKey, (req, res) => put
 router.put('/uploads/:uploadId/files/:name', authenticateJwtOrApiKey, (req, res) => putUploadFile(req, res));
 router.delete('/uploads/:uploadId/files/:name', authenticateJwtOrApiKey, (req, res) => deleteUploadFileRoute(req, res));
 router.delete('/uploads/:uploadId', authenticateJwtOrApiKey, (req, res) => deleteUploadRoute(req, res));
+// Measures (ADR-035): one platform-wide list; Super admin adds keys and tags catalog methods.
+router.get('/measures', authenticateJwtOrApiKey, getMeasures);
+router.post('/measures', authenticate, requireSuperAdmin, postMeasure);
 router.get('/:slug', authenticateJwtOrApiKey, get);
 router.post('/', authenticate, requireSuperAdmin, create);
 router.post('/:slug/run', authenticateJwtOrApiKey, run);
@@ -105,11 +110,53 @@ async function create(req, res) {
 
 async function patch(req, res) {
   try {
+    // Validate measure tags before changing anything.
+    let measures = null;
+    if (Array.isArray(req.body?.measures)) {
+      measures = [];
+      for (const m of req.body.measures) {
+        const k = await resolveMeasure(m);
+        if (k && !measures.includes(k)) measures.push(k);
+      }
+    }
     const result = await updateContribution(req.params.slug, req.body || {});
     if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    if (measures) {
+      const r = await query(
+        `UPDATE w4h.contributions SET measures = $2::text[], updated_at = NOW() WHERE id = $1 RETURNING measures`,
+        [result.row.id, measures]
+      );
+      result.row.measures = r.rows[0]?.measures || measures;
+      writeAuditLogSafe(req, {
+        action: 'contribution.measures.update',
+        resourceType: 'contribution',
+        resourceId: result.row.slug,
+        details: { measures },
+      });
+    }
     res.json(presentRow(result.row, req));
   } catch (e) {
+    if (e instanceof ProvenanceError) return res.status(e.status).json({ error: e.message });
     res.status(500).json({ error: e.message || 'Failed to update contribution' });
+  }
+}
+
+async function getMeasures(req, res) {
+  try {
+    res.json({ measures: await listMeasures() });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Failed to list measures' });
+  }
+}
+
+async function postMeasure(req, res) {
+  try {
+    const m = await addMeasure(req.body || {}, req.user?.id);
+    writeAuditLogSafe(req, { action: 'measure.create', resourceType: 'measure', resourceId: m.key, details: m });
+    res.status(201).json(m);
+  } catch (e) {
+    if (e instanceof ProvenanceError) return res.status(e.status).json({ error: e.message });
+    res.status(500).json({ error: e.message || 'Failed to add measure' });
   }
 }
 

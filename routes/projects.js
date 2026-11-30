@@ -40,6 +40,9 @@ import {
 import { assertCanIngestDataset } from '../lib/ingest-csv.js';
 import { runScopedQuery, ScopedSqlError } from '../lib/sql-scope.js';
 import { saveQueryAsSignal, DerivedSignalError } from '../lib/derived-signals.js';
+import {
+  validateSignal, setSignalVisibility, setSignalMeasure, provenanceView, ProvenanceError,
+} from '../lib/signal-provenance.js';
 import { recordUsageEventSafe } from '../lib/utils/usage.js';
 
 const router = express.Router();
@@ -109,6 +112,10 @@ router.delete('/:id/redcap/:cid', authenticate, deleteRedcapHandler);
 // Ask in SQL and derived signals (ADR-034 §5–6): scoped read-only role, never the API's privileges.
 router.post('/:id/queries', authenticateJwtOrApiKey, runProjectQueryHandler);
 router.post('/:id/queries/:qid/save-signal', authenticate, saveQuerySignalHandler);
+// Signal provenance (ADR-035): validate, share with the dataset or take back, tag a measure.
+router.post('/:id/datasets/:datasetId/signals/:signal/validate', authenticate, signalProvenanceHandler('validate'));
+router.post('/:id/datasets/:datasetId/signals/:signal/visibility', authenticate, signalProvenanceHandler('visibility'));
+router.post('/:id/datasets/:datasetId/signals/:signal/measure', authenticate, signalProvenanceHandler('measure'));
 
 const PROJECT_MEMBER_ROLES = new Set(['owner', 'editor', 'viewer']);
 
@@ -300,16 +307,19 @@ function mapPageRow(row) {
  * dataset registered before ingestion can update automatically after data arrives.
  */
 /** Registered signal names and descriptions per dataset (w4h.tables only, no data scan). */
-async function fetchSignalNamesForDatasets(ids) {
+async function fetchSignalNamesForDatasets(ids, projectId) {
   const map = new Map();
   if (!ids.length) return map;
   try {
+    // ADR-035: other projects' project-only signals are not listed.
     const res = await query(
-      `SELECT dataset_id, name, description
-       FROM w4h.tables
-       WHERE dataset_id = ANY($1::text[])
-       ORDER BY dataset_id, name`,
-      [ids]
+      `SELECT t.dataset_id, t.name, t.description
+       FROM w4h.tables t
+       LEFT JOIN w4h.signal_provenance p ON p.dataset_id = t.dataset_id AND p.signal = t.name
+       WHERE t.dataset_id = ANY($1::text[])
+         AND (p.visibility IS DISTINCT FROM 'project' OR p.project_id = $2::uuid)
+       ORDER BY t.dataset_id, t.name`,
+      [ids, projectId]
     );
     for (const r of res.rows || []) {
       const id = String(r.dataset_id);
@@ -892,7 +902,7 @@ async function getProjectOverview(req, res) {
     const linkedIds = hydratedDatasetRows.map((r) => String(r.dataset_id));
     const [ingestionById, signalsById] = await Promise.all([
       fetchIngestionSourcesForDatasets(linkedIds),
-      fetchSignalNamesForDatasets(linkedIds),
+      fetchSignalNamesForDatasets(linkedIds, projectId),
     ]);
     const datasets = hydratedDatasetRows.map((row) => {
       const meta = linkableById.get(String(row.dataset_id));
@@ -2887,6 +2897,44 @@ async function runProjectQueryHandler(req, res) {
   }
 }
 
+/** Validate / share / tag one saved-query signal of this project (ADR-035). */
+function signalProvenanceHandler(action) {
+  return async (req, res) => {
+    const projectId = await resolveProjectId(req.params.id);
+    if (!projectId) return res.status(404).json({ error: 'Project not found' });
+    if (!(await canReadProject(projectId, req.user))) return res.status(403).json({ error: 'Unauthorized' });
+    const datasetId = String(req.params.datasetId || '');
+    const signal = String(req.params.signal || '');
+    const linked = await query(
+      `SELECT 1 FROM w4h.project_datasets WHERE project_id = $1::uuid AND dataset_id = $2`,
+      [projectId, datasetId]
+    );
+    if (!linked.rowCount) return res.status(404).json({ error: 'Dataset is not linked to this project' });
+    const b = req.body || {};
+    const args = { datasetId, signal, projectId, user: req.user };
+    try {
+      let row;
+      let audit;
+      if (action === 'validate') {
+        row = await validateSignal({ ...args, note: b.note });
+        audit = { action: 'dataset.signal.validate', details: { signal, note: row.validation_note } };
+      } else if (action === 'visibility') {
+        row = await setSignalVisibility({ ...args, visibility: String(b.visibility || '') });
+        audit = { action: row.visibility === 'dataset' ? 'dataset.signal.share' : 'dataset.signal.unshare', details: { signal, project_id: String(projectId) } };
+      } else {
+        row = await setSignalMeasure({ ...args, measure: b.measure });
+        audit = { action: 'dataset.signal.measure', details: { signal, measure: row.measure_key } };
+      }
+      writeAuditLogSafe(req, { ...audit, resourceType: 'dataset', resourceId: datasetId });
+      res.json({ signal, dataset_id: datasetId, provenance: provenanceView(row) });
+    } catch (error) {
+      if (error instanceof ProvenanceError) return res.status(error.status).json({ error: error.message });
+      console.error(`signal ${action} error:`, error);
+      res.status(500).json({ error: 'Failed to update the signal' });
+    }
+  };
+}
+
 /**
  * POST /projects/:id/queries/:qid/save-signal
  * { name, subject_column, time_column?, value_columns[], description? } — re-run and save as derived_<name>.
@@ -2906,6 +2954,7 @@ async function saveQuerySignalHandler(req, res) {
       timeColumn: b.time_column ? String(b.time_column) : null,
       valueColumns: b.value_columns,
       description: b.description,
+      measure: b.measure,
       req,
     });
     res.status(201).json(out);

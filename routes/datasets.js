@@ -10,6 +10,8 @@ import {
 import { query } from '../db.js';
 import { resolveDatasetProjectLinkColumn } from '../lib/utils/datasetProjectLinkColumn.js';
 import { describeViz, runViz } from '../lib/viz-queries.js';
+import { hiddenSignals } from '../lib/signal-provenance.js';
+import { canReadProject, resolveProjectId } from '../lib/project-access.js';
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
 import { importCsvBatch, assertCanIngestDataset } from '../lib/ingest-csv.js';
 import { refreshDatasetSummaryData } from '../lib/dataset-summary-refresh.js';
@@ -1112,7 +1114,8 @@ async function getDataset(req, res) {
            ORDER BY name ASC`,
           [id]
         );
-        tables = tablesRes.rows;
+        const hidden = await hiddenSignals(id, await signalViewer(req));
+        tables = tablesRes.rows.filter((t) => !hidden.has(t.name));
       } catch {
         tables = [];
       }
@@ -1145,6 +1148,8 @@ async function getDataset(req, res) {
     FROM w4h.tables
     WHERE dataset_id = $1
   `, [dataset.id]);
+  const hiddenNames = await hiddenSignals(dataset.id, await signalViewer(req));
+  tableConfigs.rows = tableConfigs.rows.filter((t) => !hiddenNames.has(t.name));
 
   const QUERY_MAP = await getQueryMap(dataset.dataset_project_id);
 
@@ -1485,7 +1490,7 @@ async function getDatasetVizCatalog(req, res) {
     if (!access.ok) {
       return res.status(access.status || 403).json({ error: access.error || 'Unauthorized' });
     }
-    return res.json(await describeViz(datasetId));
+    return res.json(await describeViz(datasetId, await signalViewer(req)));
   } catch (error) {
     console.error('getDatasetVizCatalog error:', error);
     return res.status(500).json({ error: error.message || 'Failed to describe chartable signals' });
@@ -1501,7 +1506,7 @@ async function postDatasetViz(req, res) {
       return res.status(access.status || 403).json({ error: access.error || 'Unauthorized' });
     }
     const body = req.body || {};
-    const result = await runViz(datasetId, body);
+    const result = await runViz(datasetId, body, await signalViewer(req));
     if (!result.ok) {
       return res.status(result.status || 400).json({ error: result.error || 'Chart query failed' });
     }
@@ -1523,6 +1528,19 @@ async function postDatasetViz(req, res) {
   }
 }
 
+/**
+ * Who is looking (ADR-035): `project_id` (query or body) narrows to that project's own and
+ * dataset-wide signals, when the user takes part in it; otherwise any project the user is in.
+ */
+async function signalViewer(req) {
+  const ref = req.query?.project_id || req.body?.project_id;
+  if (ref) {
+    const pid = await resolveProjectId(ref).catch(() => null);
+    if (pid && (await canReadProject(pid, req.user))) return { projectId: pid, user: req.user };
+  }
+  return { user: req.user };
+}
+
 /** GET /datasets/:id/signals — mapped signals from w4h.tables (ADR-023). */
 async function getDatasetSignals(req, res) {
   try {
@@ -1531,7 +1549,7 @@ async function getDatasetSignals(req, res) {
     if (!access.ok) {
       return res.status(access.status || 403).json({ error: access.error || 'Unauthorized' });
     }
-    const payload = await listDatasetSignals(datasetId);
+    const payload = await listDatasetSignals(datasetId, await signalViewer(req));
     return res.json(payload);
   } catch (error) {
     console.error('getDatasetSignals error:', error);

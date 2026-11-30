@@ -950,6 +950,95 @@ CREATE TABLE IF NOT EXISTS w4h.agent_queries (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_queries_project ON w4h.agent_queries (project_id, created_at DESC);
 
+-- Signal provenance registry (ADR-035): what each signal in a dataset is and what produced it.
+-- One row per (dataset, signal). Measures are one platform-wide list so that "mets" means one
+-- thing everywhere; clashes are found by measure, not by table name.
+CREATE TABLE IF NOT EXISTS w4h.measures (
+  key text PRIMARY KEY CHECK (key ~ '^[a-z][a-z0-9_]{1,40}$'),
+  label text NOT NULL,
+  unit text,
+  description text,
+  created_by integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO w4h.measures (key, label, unit, description) VALUES
+  ('mets', 'Metabolic equivalents (METs)', 'MET', 'Energy expenditure relative to rest, per subject over time.'),
+  ('wear_compliance', 'Wear compliance', '%', 'Share of time or days a device was worn, by a stated protocol.'),
+  ('hr_anomaly', 'Heart-rate anomaly score', NULL, 'Per-sample or per-window deviation from a subject''s heart-rate baseline.'),
+  ('heart_rate', 'Heart rate', 'bpm', 'Beats per minute.'),
+  ('resting_heart_rate', 'Resting heart rate', 'bpm', 'Heart rate at rest, usually per day.'),
+  ('steps', 'Steps', 'steps', 'Step count.'),
+  ('calories', 'Energy expenditure', 'kcal', 'Calories burned.'),
+  ('sleep_duration', 'Sleep duration', 'min', 'Minutes asleep per period.')
+ON CONFLICT (key) DO NOTHING;
+
+-- Which measures a catalog contribution computes (reviewed methods); Super admin curated.
+ALTER TABLE w4h.contributions ADD COLUMN IF NOT EXISTS measures text[] NOT NULL DEFAULT ARRAY[]::text[];
+UPDATE w4h.contributions SET measures = ARRAY['mets']
+ WHERE slug IN ('w4h-sql-compute-mets', 'w4h-compute-mets') AND cardinality(measures) = 0;
+UPDATE w4h.contributions SET measures = ARRAY['wear_compliance']
+ WHERE slug = 'w4h-fitbit-wear-compliance' AND cardinality(measures) = 0;
+UPDATE w4h.contributions SET measures = ARRAY['hr_anomaly']
+ WHERE slug = 'w4h-hr-anomaly' AND cardinality(measures) = 0;
+
+CREATE TABLE IF NOT EXISTS w4h.signal_provenance (
+  dataset_id text NOT NULL,
+  signal text NOT NULL,
+  -- import: file/API ingest · redcap · contribution: catalog method run · query: saved query (person or AI)
+  producer_kind text NOT NULL CHECK (producer_kind IN ('import', 'redcap', 'contribution', 'query')),
+  producer jsonb NOT NULL DEFAULT '{}'::jsonb,       -- slug + version | query_id + sql | source_name
+  measure_key text REFERENCES w4h.measures(key) ON DELETE SET NULL ON UPDATE CASCADE,
+  sources jsonb NOT NULL DEFAULT '[]'::jsonb,       -- source tables read
+  generated_by text CHECK (generated_by IN ('user', 'ai')),
+  project_id uuid REFERENCES w4h.projects(id) ON DELETE SET NULL,  -- project it was made in
+  -- project: only the project it was made in · dataset: every project linked to the dataset
+  visibility text NOT NULL DEFAULT 'dataset' CHECK (visibility IN ('project', 'dataset')),
+  -- source: imported data · unreviewed / validated: a saved query · reviewed: a catalog method
+  review_status text NOT NULL DEFAULT 'source' CHECK (review_status IN ('source', 'unreviewed', 'validated', 'reviewed')),
+  validation_note text,
+  validated_by integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  validated_at timestamptz,
+  shared_by integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  shared_at timestamptz,
+  created_by integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (dataset_id, signal)
+);
+CREATE INDEX IF NOT EXISTS idx_signal_provenance_measure ON w4h.signal_provenance (measure_key);
+CREATE INDEX IF NOT EXISTS idx_signal_provenance_project ON w4h.signal_provenance (project_id) WHERE visibility = 'project';
+
+-- Backfill (idempotent): signals registered before the registry. Saved queries keep their
+-- project and stay project-only; everything else is dataset-wide as before.
+INSERT INTO w4h.signal_provenance (dataset_id, signal, producer_kind, producer, sources, generated_by, project_id, visibility, review_status, created_by)
+SELECT t.dataset_id, t.name,
+       CASE
+         WHEN t.mapping_json::jsonb ? 'derived' THEN 'query'
+         WHEN c.slug IS NOT NULL THEN 'contribution'
+         WHEN t.source_name = 'REDCap' THEN 'redcap'
+         ELSE 'import'
+       END,
+       CASE
+         WHEN t.mapping_json::jsonb ? 'derived' THEN jsonb_build_object('query_id', t.mapping_json::jsonb->'derived'->>'query_id', 'sql', t.mapping_json::jsonb->'derived'->>'sql')
+         WHEN c.slug IS NOT NULL THEN jsonb_build_object('slug', c.slug, 'version', c.version)
+         ELSE jsonb_build_object('source_name', t.source_name)
+       END,
+       COALESCE(t.mapping_json::jsonb->'derived'->'sources', '[]'::jsonb),
+       t.mapping_json::jsonb->'derived'->>'generated_by',
+       CASE WHEN t.mapping_json::jsonb ? 'derived' AND (t.mapping_json::jsonb->'derived'->>'project_id') ~ '^[0-9a-f-]{36}$'
+            THEN (t.mapping_json::jsonb->'derived'->>'project_id')::uuid END,
+       CASE WHEN t.mapping_json::jsonb ? 'derived' THEN 'project' ELSE 'dataset' END,
+       CASE WHEN t.mapping_json::jsonb ? 'derived' THEN 'unreviewed' WHEN c.slug IS NOT NULL THEN 'reviewed' ELSE 'source' END,
+       NULL
+  FROM w4h.tables t
+  LEFT JOIN w4h.contributions c ON c.slug = t.source_name
+ WHERE t.dataset_id IS NOT NULL AND t.name IS NOT NULL
+ON CONFLICT (dataset_id, signal) DO NOTHING;
+UPDATE w4h.signal_provenance p SET measure_key = c.measures[1]
+  FROM w4h.contributions c
+ WHERE p.producer_kind = 'contribution' AND p.measure_key IS NULL
+   AND c.slug = p.producer->>'slug' AND cardinality(c.measures) > 0;
+
 -- Platform access requests (ADR-028): a prospective PI with a verified USC email asks for a
 -- Team admin account + initial team. Not an account until a Super admin fulfills it.
 CREATE TABLE IF NOT EXISTS w4h.access_requests (
