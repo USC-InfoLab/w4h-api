@@ -26,6 +26,7 @@ Agent playbook for the **Wearables for Health (W4H) Toolkit** HTTP API: Node.js 
 | SQL analytics | `POST /datasets/:id/contributions/:slug/sql` | `lib/sql-contribution-engine.js` (bind identifiers from `w4h.tables`, execute, materialize new table) |
 | Contributions catalog | `/contributions/*` | `lib/contributions.js`; seed rows + `runnable` flags in `data/schema.sql` |
 | Cohort / chart analytics | `/datasets/:id/analytics/*` | `lib/cohort-analytics.js`, `lib/viz-queries.js` |
+| AI agent + Ask in SQL (ADR-034) | `POST /ai/chat` (app shell), `POST /projects/:id/queries`, `POST /projects/:id/queries/:qid/save-signal` | `lib/ai/agent.js`, `lib/ai/tools.js`, `lib/sql-scope.js`, `lib/derived-signals.js` |
 
 Because the runner and SQL engine read sibling folders (`CONTRIBUTION_RUNNER_REPO_ROOT`, default `..`), in-app Run only works when contribution repos can live next to this checkout, and on a host with Python. The Docker image has no Python, so in-app Run of importers there is designed but not built (ADR-022, MVP D-31).
 
@@ -282,7 +283,7 @@ Before considering work **done**:
 - **HIPAA-oriented:** audit log append-only (`w4h.audit_log`); bcrypt rounds via `BCRYPT_ROUNDS`; break-glass CLI documented.
 - **API keys:** hashed at rest; wrap secret `API_KEY_WRAP_SECRET` or `TOKEN_SECRET`.
 - **SQL injection:** only parameterized queries; no string-concatenated user SQL.
-- **Arbitrary SQL:** forbidden from clients — see [Hard boundaries](#hard-boundaries).
+- **Client- or AI-written SQL:** runs only through `lib/sql-scope.js` (per-project read-only role, read-only transaction, time and row limits; ADR-034) — never with the API's privileges. See [Hard boundaries](#hard-boundaries).
 - **PHI in AI paths:** `lib/ai/phi.js` — follow existing patterns when touching `/ai/*`.
 
 ---
@@ -293,7 +294,7 @@ Do **not** without explicit human/ADR approval:
 
 | Rule | Reason |
 |------|--------|
-| Accept raw SQL from request bodies | ADR-023; use `sql-contribution-engine` + vetted YAML |
+| Run SQL from request bodies or the AI with the API's own privileges | ADR-034: only `runScopedQuery` in `lib/sql-scope.js` (Ask in SQL, `run_query`); writes go through W4H (`lib/derived-signals.js`). Catalog analytics stay YAML-bound (ADR-023) |
 | Add formula-owning `lib/dataset-*.js` | Analytics formulas belong in contribution repos |
 | Reintroduce `project_notebooks` | ADR-018 contributions model |
 | Treat collaborating-team / `project_teams` as a product surface | ADR-027 — People + linked datasets |
@@ -373,7 +374,7 @@ Use `w4h-repos.code-workspace` when a single feature spans API + app + docs.
 
 1. **Ingest:** importers post 500-row chunks to `POST /datasets/:id/import/csv-batch`. `lib/ingest-csv.js` creates `ds_<dataset_id>.<table_prefix>_<signal>` and upserts its `w4h.tables` mapping.
 2. **In-app Run (ADR-022):** `POST /contributions/:slug/run` makes `lib/contribution-runner.js` spawn `../<slug>/run.sh` with the user's `W4H_API_KEY`, `W4H_API_BASE` and `W4H_DATASET_ID`. Stdout lines `@@PROGRESS@@ {json}` drive the progress bar.
-3. **SQL analytics (ADR-023):** `lib/sql-contribution-engine.js` reads `../<slug>/manifest.yaml` and `sql/`, binds identifiers from `w4h.tables`, and runs in-process. There is no free-SQL endpoint.
+3. **SQL analytics (ADR-023):** `lib/sql-contribution-engine.js` reads `../<slug>/manifest.yaml` and `sql/`, binds identifiers from `w4h.tables`, and runs in-process. Person- or AI-written SQL (ADR-034) runs only as the project's scoped read-only role (`lib/sql-scope.js`); saved results become `derived_<name>` signals with provenance.
 4. **Extensions:** the operator installs `fft_approximate` on their Postgres; notebooks call it directly.
 
 **Layout:** clone every repo as a sibling in one folder. The API finds contributions at `../<slug>` (override `CONTRIBUTION_RUNNER_REPO_ROOT`) and docs at `DOCS_REPO_PATH=../w4h-docs`.

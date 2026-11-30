@@ -932,6 +932,24 @@ CREATE TABLE IF NOT EXISTS w4h.redcap_connections (
 );
 CREATE INDEX IF NOT EXISTS idx_redcap_connections_project ON w4h.redcap_connections (project_id);
 
+-- Agent and user SQL queries (ADR-034 §5): what ran as the project's scoped role, for
+-- provenance, audit and "save as signal" / "save as draft". Results are not stored.
+CREATE TABLE IF NOT EXISTS w4h.agent_queries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  project_id uuid NOT NULL REFERENCES w4h.projects(id) ON DELETE CASCADE,
+  dataset_id text REFERENCES w4h.datasets(id) ON DELETE SET NULL,
+  user_id integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  sql text NOT NULL,
+  purpose text,
+  generated_by text NOT NULL DEFAULT 'ai' CHECK (generated_by IN ('ai', 'user')),
+  model text,
+  columns jsonb,
+  row_count integer,
+  duration_ms integer,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_agent_queries_project ON w4h.agent_queries (project_id, created_at DESC);
+
 -- Platform access requests (ADR-028): a prospective PI with a verified USC email asks for a
 -- Team admin account + initial team. Not an account until a Super admin fulfills it.
 CREATE TABLE IF NOT EXISTS w4h.access_requests (

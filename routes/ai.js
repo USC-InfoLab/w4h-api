@@ -14,6 +14,8 @@ import { estimateTokens, stripSuggestions } from '../lib/ai/reply.js';
 import { readAttachments, withAttachments } from '../lib/ai/attachments.js';
 import { publicChatError } from '../lib/ai/errors.js';
 import { buildSystemPrompt } from '../lib/ai/prompt.js';
+import { agentEnabled, runAgent } from '../lib/ai/agent.js';
+import { canReadProject, resolveProjectId } from '../lib/project-access.js';
 import {
   authorizeAiCall,
   getAiStatus,
@@ -353,11 +355,96 @@ router.post('/chat', authenticate, async (req, res) => {
     });
   };
 
-  const persistAndRecord = async (reply) => {
+  const persistAndRecord = async (reply, extra) => {
     const conv = await saveTurn(reply.text);
-    recordTurn(reply, conv);
+    recordTurn(reply, conv, extra);
     return conv;
   };
+
+  // Agent mode (ADR-034): tools run as this user, inside the project they are looking at.
+  // Not on the dev Claude Code path (no tool support there) and not in the Platform Admin shell.
+  if (agentEnabled() && !useClaudeCodeDev && ctx.shell === 'app') {
+    let projectId = null;
+    if (ctx.projectId) {
+      const pid = await resolveProjectId(ctx.projectId).catch(() => null);
+      if (pid && (await canReadProject(pid, req.user))) projectId = pid;
+    }
+    const agentCtx = {
+      user: req.user,
+      projectId,
+      datasetId: projectId ? ctx.datasetId : null,
+      req,
+      generatedBy: 'ai',
+      model: auth.model,
+    };
+    const agentExtra = (reply) => ({
+      agent: true,
+      steps: reply.steps.length,
+      tools: [...new Set(reply.steps.map((s) => s.name))],
+      project_id: projectId ? String(projectId) : null,
+    });
+    const agentArgs = { apiKey: auth.apiKey, model: auth.model, system, messages: modelMessages, ctx: agentCtx };
+
+    if (!ctx.stream) {
+      try {
+        const reply = await runAgent(agentArgs);
+        const conv = await persistAndRecord(reply, agentExtra(reply));
+        res.json({
+          reply: reply.text,
+          conversation: conv,
+          model: reply.model,
+          usage: reply.usage,
+          steps: reply.steps,
+          artifacts: reply.artifacts,
+        });
+      } catch (err) {
+        console.error('ai agent:', err);
+        res.status(err.status === 429 ? 429 : 502).json(errorBody(err));
+      }
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) abortController.abort();
+    });
+    const send = (event) => {
+      if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(event)}\n\n`);
+    };
+    const doneSteps = [];
+    try {
+      const reply = await runAgent({
+        ...agentArgs,
+        signal: abortController.signal,
+        onEvent: (e) => {
+          if (e.type === 'tool_end') doneSteps.push(e);
+          send(e);
+        },
+      });
+      // Steps stream as they happen; the final answer arrives in one piece (ADR-034, open item).
+      if (reply.text) send({ type: 'delta', text: reply.text });
+      const conv = await persistAndRecord(reply, agentExtra(reply));
+      send({ type: 'done', conversation: conv, model: reply.model, usage: reply.usage, steps: reply.steps });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        const usage = { input_tokens: estimateTokens(system), output_tokens: 0 };
+        recordTurn({ model: auth.model, usage }, null, {
+          stopped: true, usage_estimated: true, agent: true, steps: doneSteps.length,
+        });
+      } else {
+        console.error('ai agent stream:', err);
+        send({ type: 'error', ...errorBody(err) });
+      }
+    } finally {
+      res.end();
+    }
+    return;
+  }
 
   if (!ctx.stream) {
     try {

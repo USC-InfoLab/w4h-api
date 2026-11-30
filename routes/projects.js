@@ -13,6 +13,13 @@ import { renderDoc, stripLeadingTitleHeading } from '../lib/utils/md-render.js';
 import { preparePageHtml, sanitizePageHtml } from '../lib/utils/page-html.js';
 import { fetchIngestionSourcesForDatasets } from '../lib/dataset-metadata-summary.js';
 import {
+  canManageProject,
+  canReadProject,
+  getMembership,
+  getProjectTeamId,
+  resolveProjectId,
+} from '../lib/project-access.js';
+import {
   addProjectAnalysis,
   buildAnalysisNotebook,
   isDatasetLinked,
@@ -31,6 +38,8 @@ import {
   syncConnection as syncRedcapConnection,
 } from '../lib/redcap.js';
 import { assertCanIngestDataset } from '../lib/ingest-csv.js';
+import { runScopedQuery, ScopedSqlError } from '../lib/sql-scope.js';
+import { saveQueryAsSignal, DerivedSignalError } from '../lib/derived-signals.js';
 import { recordUsageEventSafe } from '../lib/utils/usage.js';
 
 const router = express.Router();
@@ -97,6 +106,9 @@ router.get('/:id/redcap/:cid/dictionary', authenticate, redcapDictionaryHandler)
 router.put('/:id/redcap/:cid/mapping', authenticate, saveRedcapMappingHandler);
 router.post('/:id/redcap/:cid/sync', authenticate, syncRedcapHandler);
 router.delete('/:id/redcap/:cid', authenticate, deleteRedcapHandler);
+// Ask in SQL and derived signals (ADR-034 §5–6): scoped read-only role, never the API's privileges.
+router.post('/:id/queries', authenticate, runProjectQueryHandler);
+router.post('/:id/queries/:qid/save-signal', authenticate, saveQuerySignalHandler);
 
 const PROJECT_MEMBER_ROLES = new Set(['owner', 'editor', 'viewer']);
 
@@ -121,10 +133,6 @@ async function isUserOnTeam(userId, teamId) {
   return res.rowCount > 0;
 }
 
-async function getProjectTeamId(projectId) {
-  const res = await query(`SELECT team_id FROM w4h.projects WHERE id = $1::uuid`, [projectId]);
-  return res.rowCount ? res.rows[0].team_id : null;
-}
 
 /** Owning team plus active collaborating teams (ADR-027). */
 async function getProjectTeamIds(projectId) {
@@ -197,31 +205,7 @@ async function canAccessTeam(user, teamId) {
   return isUserOnTeam(user.id, teamId);
 }
 
-async function getMembership(projectId, userId) {
-  const res = await query(
-    `SELECT role
-     FROM w4h.project_members
-     WHERE project_id = $1::uuid AND user_id = $2`,
-    [projectId, userId]
-  );
-  return res.rowCount ? res.rows[0] : null;
-}
 
-/** Project participant: project member, or team Admin on the owning team (not Super admin). */
-async function canReadProject(projectId, user) {
-  if (!user) return false;
-  if (isSuperAdmin(user.role)) return false;
-  const member = await getMembership(projectId, user.id);
-  if (member) return true;
-  const teamId = await getProjectTeamId(projectId);
-  if (!teamId) return false;
-  // Per-team membership role only (ADR-004) — a global users.role = team_admin must not leak across teams.
-  const teamRole = await query(
-    `SELECT role FROM w4h.team_members WHERE team_id = $1::uuid AND user_id = $2`,
-    [teamId, user.id]
-  );
-  return teamRole.rowCount > 0 && teamRole.rows[0].role === 'team_admin';
-}
 
 /** Can see the project workspace (P-06): participant, or any member of the owning team. */
 async function canViewProject(projectId, user) {
@@ -230,19 +214,6 @@ async function canViewProject(projectId, user) {
   return isUserOnTeam(user.id, await getProjectTeamId(projectId));
 }
 
-async function canManageProject(projectId, user) {
-  if (!user) return false;
-  const teamId = await getProjectTeamId(projectId);
-  if (teamId) {
-    const teamRole = await query(
-      `SELECT role FROM w4h.team_members WHERE team_id = $1::uuid AND user_id = $2`,
-      [teamId, user.id]
-    );
-    if (teamRole.rowCount && teamRole.rows[0].role === 'team_admin') return true;
-  }
-  const member = await getMembership(projectId, user.id);
-  return !!member && member.role === 'owner';
-}
 
 /** Doc-11 (product): anyone with access to the project can create/edit/delete its pages. */
 async function canEditProjectPages(projectId, user) {
@@ -702,18 +673,6 @@ function normalizeOrgWebsiteUrl(row) {
   return s || null;
 }
 
-async function resolveProjectId(projectRef) {
-  const ref = String(projectRef || '').trim();
-  if (!ref) return null;
-  const found = await query(
-    `SELECT id
-     FROM w4h.projects
-     WHERE id::text = $1 OR slug = $1
-     LIMIT 1`,
-    [ref]
-  );
-  return found.rowCount ? found.rows[0].id : null;
-}
 
 async function ensureUniqueSlug(base) {
   const baseSlug = slugify(base) || `project-${Date.now()}`;
@@ -2883,6 +2842,77 @@ async function issueProjectDbToken(req, res) {
     });
   } catch (error) {
     res.status(500).json({ error: error.message || 'Failed to issue DB token' });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ask in SQL + derived signals (ADR-034 §5–6)
+// ---------------------------------------------------------------------------
+
+/** POST /projects/:id/queries { dataset_id, sql, purpose } — run a person-written SELECT as the project's scoped role. */
+async function runProjectQueryHandler(req, res) {
+  const projectId = await resolveProjectId(req.params.id);
+  if (!projectId) return res.status(404).json({ error: 'Project not found' });
+  if (!(await canReadProject(projectId, req.user))) return res.status(403).json({ error: 'Unauthorized' });
+  const datasetId = String(req.body?.dataset_id || '').trim();
+  const sql = String(req.body?.sql || '');
+  if (!datasetId || !sql.trim()) return res.status(400).json({ error: 'dataset_id and sql are required' });
+  try {
+    const result = await runScopedQuery({ projectId, datasetId, sql });
+    const purpose = req.body?.purpose ? String(req.body.purpose).slice(0, 300) : null;
+    const saved = (await query(
+      `INSERT INTO w4h.agent_queries (project_id, dataset_id, user_id, sql, purpose, generated_by, columns, row_count, duration_ms)
+       VALUES ($1::uuid, $2, $3, $4, $5, 'user', $6::jsonb, $7, $8) RETURNING id`,
+      [projectId, datasetId, req.user.id, result.sql, purpose, JSON.stringify(result.columns), result.row_count, result.duration_ms]
+    )).rows[0];
+    auditProjectAction(req, 'project.query', projectId, {
+      resourceType: 'dataset',
+      resourceId: datasetId,
+      details: { query_id: saved.id, row_count: result.row_count, generated_by: 'user' },
+    });
+    res.json({
+      query_id: saved.id,
+      dataset_id: datasetId,
+      sql: result.sql,
+      columns: result.columns,
+      rows: result.rows,
+      row_count: result.row_count,
+      truncated: result.truncated,
+      duration_ms: result.duration_ms,
+    });
+  } catch (error) {
+    if (error instanceof ScopedSqlError) return res.status(error.status || 400).json({ error: error.message });
+    console.error('runProjectQuery error:', error);
+    res.status(500).json({ error: 'Failed to run the query' });
+  }
+}
+
+/**
+ * POST /projects/:id/queries/:qid/save-signal
+ * { name, subject_column, time_column?, value_columns[], description? } — re-run and save as derived_<name>.
+ */
+async function saveQuerySignalHandler(req, res) {
+  const projectId = await resolveProjectId(req.params.id);
+  if (!projectId) return res.status(404).json({ error: 'Project not found' });
+  if (!(await canReadProject(projectId, req.user))) return res.status(403).json({ error: 'Unauthorized' });
+  const b = req.body || {};
+  try {
+    const out = await saveQueryAsSignal({
+      user: req.user,
+      projectId,
+      queryId: req.params.qid,
+      name: b.name,
+      subjectColumn: b.subject_column ? String(b.subject_column) : '',
+      timeColumn: b.time_column ? String(b.time_column) : null,
+      valueColumns: b.value_columns,
+      description: b.description,
+      req,
+    });
+    res.status(201).json(out);
+  } catch (error) {
+    if (error instanceof DerivedSignalError) return res.status(error.status || 400).json({ error: error.message });
+    console.error('saveQuerySignal error:', error);
+    res.status(500).json({ error: 'Failed to save the signal' });
   }
 }
 
