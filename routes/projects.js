@@ -107,7 +107,7 @@ router.put('/:id/redcap/:cid/mapping', authenticate, saveRedcapMappingHandler);
 router.post('/:id/redcap/:cid/sync', authenticate, syncRedcapHandler);
 router.delete('/:id/redcap/:cid', authenticate, deleteRedcapHandler);
 // Ask in SQL and derived signals (ADR-034 §5–6): scoped read-only role, never the API's privileges.
-router.post('/:id/queries', authenticate, runProjectQueryHandler);
+router.post('/:id/queries', authenticateJwtOrApiKey, runProjectQueryHandler);
 router.post('/:id/queries/:qid/save-signal', authenticate, saveQuerySignalHandler);
 
 const PROJECT_MEMBER_ROLES = new Set(['owner', 'editor', 'viewer']);
