@@ -3,3 +3,6 @@ node_modules/*
 .env
 public/
 break-glass-audit.log
+
+# clasp: per-person script binding (copy .clasp.json.example)
+apps-script/**/.clasp.json
