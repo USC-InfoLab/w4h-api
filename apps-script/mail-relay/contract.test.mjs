@@ -64,3 +64,11 @@ test("a refusal from Code.gs (revoked token, recipient not allowed) rejects with
   await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { code: 'W4H_RELAY', status: 401 });
   assert.equal(sent.length, 0);
 });
+
+test('a 200 answer that is not the relay\'s JSON (Google\'s "Authorization is required" page) rejects with code W4H_RELAY', async () => {
+  setup();
+  globalThis.fetch = async () => new Response('<html>Authorization is required to perform that action.</html>', {
+    status: 200, headers: { 'content-type': 'text/html' },
+  });
+  await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { code: 'W4H_RELAY', status: 200 });
+});
