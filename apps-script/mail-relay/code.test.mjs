@@ -2,15 +2,17 @@
 import assert from 'node:assert/strict';
 import { loadRelay } from './gas-mock.mjs';
 
-const { ctx, sheets, sent, props, state, post } = loadRelay();
+const { ctx, sheets, sent, props, state, errors, post } = loadRelay();
 
 let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
 ctx.setupSheets();
+state.uuids.push('01234567-0123-4123-8123-012345678901'); // all digits: Sheets would store 01234567 as a number
 ok(sheets.Allowed.rows[1][0] === 'usc.edu', 'usc.edu allowed by default');
 const tokA = ctx.issueToken('Tester A');
 const tokB = ctx.issueToken('Tester B');
 ok(/^w4hmr_[a-f0-9]{8}_[a-f0-9]{48}$/.test(tokA), 'token format matches the API and container relay');
 ok(!JSON.stringify(sheets.Testers.rows).includes(tokA.split('_')[2]), 'sheet stores hash only');
+ok(/[a-df]/.test(tokA.split('_')[1]), 'tester id keeps a letter, so Sheets stores it as text');
 const base = { to: 'pi@usc.edu', subject: 'Your W4H sign-in code', text: 'Code 654321' };
 ok(post({ ...base, token: tokA }).ok === true, 'sends with a valid token');
 ok(sent[0].o.name === 'W4H Pilot' && sent[0].to === 'pi@usc.edu', 'sends as W4H Pilot');
@@ -33,12 +35,29 @@ ok(att.ok && sent.at(-1).o.attachments[0].name === 'w4h-usage.csv' && sent.at(-1
 ok(post('{nope').status === 400, 'bad JSON');
 // daily limit per tester
 const rowB = sheets.Testers.rows.find((r) => tokB.includes(r[0])); rowB[3] = 4;
-const usedB = Number([...props.entries()].find(([k]) => k.endsWith(rowB[0]))[1]);
+const today = new Date().toISOString().slice(0, 10);
+const usedB = Number(props.get('usage:' + rowB[0]).split(':')[1]);
+ok(props.get('usage:' + rowB[0]) === `${today}:${usedB}`, 'one usage key per tester: <UTC day>:<recipients>');
 for (let i = usedB; i < 4; i++) post({ ...base, token: tokB });
 ok(post({ ...base, token: tokB }).status === 429, 'per-tester daily limit');
 ok(post({ ...base, token: tokA }).ok, 'other tester unaffected');
+props.set('usage:' + rowB[0], '2000-01-01:4');
+ok(post({ ...base, token: tokB }).ok && props.get('usage:' + rowB[0]) === `${today}:1`, 'a new UTC day starts the count again');
+// failures: one Log row with the matching outcome, and nothing that was sent is ever answered as an error
+const logged = () => sheets.Log.rows.at(-1)[2];
+const sentBefore = sent.length;
+state.lockBusy = true; ok(post({ ...base, token: tokA }).status === 503 && logged() === 'busy', 'busy lock: 503, logged'); state.lockBusy = false;
+ok(sent.length === sentBefore, 'nothing sent while busy');
+state.propsThrow = true;
+ok(post({ ...base, token: tokA }).ok === true && sent.length === sentBefore + 1 && logged() === 'sent', 'sent, usage not recorded: answer stays ok');
+state.propsThrow = false;
+sheets.Log.failWrites = true;
+ok(post({ ...base, token: tokA }).ok === true, 'sent, Log not written: answer stays ok');
+ok(post({ ...base }).status === 401 && post({ ...base, token: tokA, to: 'x@ucla.edu' }).status === 403, 'Log not written: refusals keep their status');
+sheets.Log.failWrites = false;
+ok(errors.some((e) => /could not record usage/.test(e)) && errors.some((e) => /could not write the Log row for sent/.test(e)), 'bookkeeping failures go to Executions');
 state.quota = 0; ok(post({ ...base, token: tokA }).status === 429, 'Gmail quota respected'); state.quota = 50;
-state.sendThrows = true; ok(post({ ...base, token: tokA }).status === 502, 'send failure'); state.sendThrows = false;
+state.sendThrows = true; ok(post({ ...base, token: tokA }).status === 502 && sheets.Log.rows.at(-1)[2] === 'send_error', 'send failure'); state.sendThrows = false;
 ok(ctx.revokeToken(rowA[0]) && post({ ...base, token: tokA }).status === 401, 'revoke works immediately');
 const logText = JSON.stringify(sheets.Log.rows);
 ok(!logText.includes('654321') && !logText.includes('sign-in') && !logText.includes('pi@usc.edu'), 'log has metadata only');

@@ -4,6 +4,6 @@ node_modules/*
 public/
 break-glass-audit.log
 
-# clasp: per-person script binding (copy .clasp.json.example)
+# clasp: per-checkout script binding (copy .clasp.json.example) and any local clasp login (.clasprc.json holds OAuth tokens)
 apps-script/**/.clasp.json
 apps-script/**/.clasprc.json

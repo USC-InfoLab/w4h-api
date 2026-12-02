@@ -273,7 +273,7 @@ Before considering work **done**:
 - [ ] Routes/mounts changed → `npm run index:api`, `API_INDEX.md` updated and committed
 - [ ] DDL changed → `data/schema.sql` (+ ACL file if needed) aligned with handlers
 - [ ] No secrets in diff (`.env`, keys, tokens)
-- [ ] Manually exercised changed endpoints (no automated suite)
+- [ ] `npm test` passes; manually exercised changed endpoints (the suite covers only `lib/**/*.test.js` and the mail relay)
 - [ ] Product-visible behavior → sibling `w4h-app` / `w4h-docs` tracked or noted in PR
 - [ ] Did not regenerate `API_INDEX.md` on every `npm start`
 

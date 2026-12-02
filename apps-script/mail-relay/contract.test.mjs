@@ -65,10 +65,18 @@ test("a refusal from Code.gs (revoked token, recipient not allowed) rejects with
   assert.equal(sent.length, 0);
 });
 
-test('a 200 answer that is not the relay\'s JSON (Google\'s "Authorization is required" page) rejects with code W4H_RELAY', async () => {
+test('a 200 answer that is not the relay\'s JSON (Google\'s "Authorization is required" page) rejects with code W4H_RELAY and status 502', async () => {
   setup();
-  globalThis.fetch = async () => new Response('<html>Authorization is required to perform that action.</html>', {
+  globalThis.fetch = async () => new Response('<html><head><title>Authorization is required</title></head><body>…</body></html>', {
     status: 200, headers: { 'content-type': 'text/html' },
   });
-  await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { code: 'W4H_RELAY', status: 200 });
+  await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), {
+    code: 'W4H_RELAY', status: 502, message: /\("Authorization is required"\).*approve its permissions/,
+  });
+});
+
+test('the health answer of GET /exec (what a POST turned into a GET reaches) is not a sent message', async () => {
+  const { ctx } = setup();
+  globalThis.fetch = async () => new Response(ctx.doGet().t, { status: 200 });
+  await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { code: 'W4H_RELAY', status: 502 });
 });

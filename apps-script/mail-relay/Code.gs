@@ -6,7 +6,8 @@
  * W4H team manages lives in the Sheet:
  *   Testers  — one row per pilot install: id, name, token hash, daily limit, active, extra allowed
  *   Allowed  — recipient domains (usc.edu) or single addresses allowed for every install
- *   Log      — metadata only: time, tester id, recipients, domains, outcome. Never subjects or bodies.
+ *   Log      — metadata only: time, tester id, outcome, recipient count, domains, attachment count.
+ *              Never subjects, bodies or addresses.
  * Menu "W4H relay" issues and revokes tokens. Edits to the Sheet apply to the next email.
  *
  * Request (POST, JSON): { token, to, subject, text?, html?, reply_to?,
@@ -25,7 +26,7 @@ var MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 var SENDER_NAME = 'W4H Pilot';
 // Bump on every change (yyyy-mm-dd.n). GET on the /exec URL answers it, which shows the code a
 // deployment serves after `clasp update-deployment` (see README.md).
-var RELAY_VERSION = '2026-12-01.1';
+var RELAY_VERSION = '2026-12-02.1';
 
 // ---------------------------------------------------------------------------
 // Sheet setup and menu
@@ -121,7 +122,9 @@ function issueToken(name) {
   setupSheets();
   var existing = testerRows().map(function (t) { return t.id; });
   var id;
-  do { id = randomHex(8); } while (existing.indexOf(id) !== -1);
+  // Sheets turns an id with no letter other than e (01234567, 123e4567) into a number, and that
+  // token would never match again: every id gets at least one of a-d or f.
+  do { id = randomHex(8); } while (existing.indexOf(id) !== -1 || !/[a-df]/.test(id));
   var secret = randomHex(48);
   SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TESTERS).appendRow([
     id, name, sha256Hex(secret), DEFAULT_DAILY_LIMIT, true, '', new Date().toISOString(), '',
@@ -219,20 +222,22 @@ function validateMessage(body, tester) {
 }
 
 // ---------------------------------------------------------------------------
-// Daily counts per tester (Script Properties, UTC day). Gmail's own quota is the global cap.
+// Daily counts per tester: one Script Property per tester, "usage:<id>" = "<UTC day>:<recipients>".
+// Gmail's own quota is the global cap.
 // ---------------------------------------------------------------------------
 
-function usageKey(id) {
-  return 'usage:' + new Date().toISOString().slice(0, 10) + ':' + id;
-}
-
+/** Never throws: a Log that cannot be written must not change the answer. */
 function logRow(testerId, outcome, msg) {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_LOG);
-  if (!sheet) return;
-  var to = msg && msg.to ? msg.to : [];
-  var domains = to.map(function (a) { return a.split('@')[1].toLowerCase(); })
-    .filter(function (d, i, arr) { return arr.indexOf(d) === i; });
-  sheet.appendRow([new Date().toISOString(), testerId || '', outcome, to.length, domains.join(' '), msg && msg.blobs ? msg.blobs.length : 0]);
+  try {
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_LOG);
+    if (!sheet) return;
+    var to = msg && msg.to ? msg.to : [];
+    var domains = to.map(function (a) { return a.split('@')[1].toLowerCase(); })
+      .filter(function (d, i, arr) { return arr.indexOf(d) === i; });
+    sheet.appendRow([new Date().toISOString(), testerId || '', outcome, to.length, domains.join(' '), msg && msg.blobs ? msg.blobs.length : 0]);
+  } catch (e) {
+    console.error('W4H relay: could not write the Log row for ' + outcome + ': ' + e);
+  }
 }
 
 function json(obj) {
@@ -251,12 +256,19 @@ function handleSend(body) {
     return msg;
   }
 
+  // tryLock, not waitLock: a wait that ends after the API's 30 s timeout would send a message the
+  // user was told had failed.
   var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  if (!lock.tryLock(10000)) {
+    logRow(tester.id, 'busy', msg);
+    return fail(503, 'The relay is busy; try again in a minute');
+  }
   try {
     var props = PropertiesService.getScriptProperties();
-    var key = usageKey(tester.id);
-    var used = Number(props.getProperty(key) || 0);
+    var key = 'usage:' + tester.id;
+    var day = new Date().toISOString().slice(0, 10);
+    var saved = String(props.getProperty(key) || '').split(':');
+    var used = saved[0] === day ? Number(saved[1]) || 0 : 0;
     if (used + msg.to.length > tester.daily_limit || MailApp.getRemainingDailyQuota() < msg.to.length) {
       logRow(tester.id, 'rate_limited', msg);
       return fail(429, 'Daily email limit reached for this installation; try again tomorrow');
@@ -268,10 +280,17 @@ function handleSend(body) {
     try {
       MailApp.sendEmail(msg.to.join(','), msg.subject, msg.text || ' ', options);
     } catch (e) {
+      console.error('W4H relay: send failed for ' + tester.id + ': ' + e);
       logRow(tester.id, 'send_error', msg);
       return fail(502, 'The relay could not send the message');
     }
-    props.setProperty(key, String(used + msg.to.length));
+    // The message is sent: from here on nothing may turn the answer into an error, or the user
+    // would send it again.
+    try {
+      props.setProperty(key, day + ':' + (used + msg.to.length));
+    } catch (e) {
+      console.error('W4H relay: sent, but could not record usage for ' + tester.id + ': ' + e);
+    }
     logRow(tester.id, 'sent', msg);
     return { ok: true, message_id: null };
   } finally {
@@ -289,6 +308,7 @@ function doPost(e) {
   try {
     return json(handleSend(body));
   } catch (err) {
+    console.error('W4H relay: ' + (err && err.stack || err));
     return json(fail(500, 'Internal error'));
   }
 }
