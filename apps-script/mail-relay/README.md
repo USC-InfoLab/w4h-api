@@ -1,17 +1,27 @@
 # W4H mail relay (Google Apps Script)
 
-The free relay that pilot installs send mail through (ADR-031 §7). It runs as a web app bound to a Google Sheet in the W4H Gmail account. The Sheet holds the testers, the allowed recipients and the log. Day-to-day operation (issuing and revoking tokens, the Sheet tabs, quotas) and building a **new** relay from scratch: `w4h-docs/dev/pilot-mail-relay-runbook.md`. This page is for the **existing** live relay: it binds clasp to it and ships changes to it. There is one relay Sheet and one deployment; changes are tested here with `npm test`, never on a second Sheet.
+The free relay that pilot installs send mail through (ADR-031 §7). It runs as a web app bound to a Google Sheet in the W4H Gmail account. The Sheet holds the testers, the allowed recipients and the log. Day-to-day operation (issuing and revoking tokens, the Sheet tabs, quotas, reading the Log) and building a **new** relay from scratch: `w4h-docs/dev/pilot-mail-relay-runbook.md`. This page is for the **existing** live relay: it binds clasp to it and ships changes to it. There is one relay Sheet and one deployment. Changes are tested with `npm test`, and may be tried on a throwaway Sheet first (*Try a change on a scratch Sheet*), never on a copy of the relay Sheet, which would carry the testers' live tokens.
 
 The code lives here, next to the API's relay client (`lib/mailer.js`), so one `npm test` covers both sides of the contract:
 
 | File | What it is |
 |---|---|
 | `Code.gs`, `appsscript.json` | The script and its manifest: the only files clasp pushes (`.claspignore`) |
-| `code.test.mjs` | Code.gs against mocked Google services: tokens, recipients, daily limits, and what happens when the Log, the usage count or the lock fails |
-| `contract.test.mjs` | `lib/mailer.js` posting to Code.gs through a fetch stub: URL, token, attachments, refusals, and answers that are not a sent message |
+| `code.test.mjs` | Code.gs against mocked Google services: tokens, recipients, attachments, the tester's daily limit and Gmail's quota, repeated request ids, the Log's columns and outcomes, internal errors (500), the manifest, and what happens when the Log, the usage count or the lock fails |
+| `contract.test.mjs` | `lib/mailer.js` posting to Code.gs through a fetch stub, and through a local HTTP server that answers like Apps Script (302, then GET): URL, token, attachments, html and reply_to, refusals, answers that are not a sent message, and the retry (a lost answer is not sent twice, a busy relay is retried once, a refusal is never retried) |
 | `gas-mock.mjs` | The mocks both tests use |
 
-The container relay with the same contract is `w4h-docker/mail-relay/`.
+The container relay in `w4h-docker/mail-relay/` has the same contract, except that it ignores `request_id` (so the API never retries it) and keeps the first 5 attachments instead of refusing more.
+
+## How a message travels
+
+1. The API (`lib/mailer.js`) posts JSON to the kit's `W4H_MAIL_RELAY_URL` (the `/exec` address) with the tester's token and a new `request_id`. Google answers 302; `fetch` follows it with a GET and reads the answer.
+2. `Code.gs` checks the token against **Testers**, takes the script lock (10 s at most, else 503 `busy`), and answers a `request_id` it already sent for this tester as sent, without sending again (`duplicate`). Then it checks the recipients and the message, the tester's `daily_limit` and Gmail's quota, and sends as the W4H account.
+3. Every attempt adds one **Log** row: `time`, `tester_id`, `outcome`, `recipients`, `domains`, `attachments`, `request_id`, `used_today`. Never subjects, bodies or addresses. Bad JSON (400) and internal errors (500) add none; **Executions** has the 500's stack.
+4. Two Script Properties per tester, written together after a send only: `usage:<tester id>` = `<UTC day>:<recipients>` (the daily count) and `sent:<tester id>` = the tester's last 20 sent request ids (the duplicate check).
+5. The API retries once, `/exec` only, when a second attempt cannot send twice: no connection, a dropped connection, the relay's 500 or 503, or a page that is not its JSON. Not after `send_error` (502), a refusal (4xx) or the 30 s timeout, which tells the user the message may still arrive.
+
+Log outcomes: `sent`, `sent_unrecorded` (sent, but the daily count and request id could not be saved), `duplicate`, `unauthorized` (401, no tester id), `rejected_400`, `rejected_403`, `rejected_413`, `busy` (503), `rate_limited` (429, the tester's limit), `gmail_quota` (429, Gmail's daily quota), `send_error` (502).
 
 ## The relay address must never change
 
@@ -24,105 +34,142 @@ That address belongs to one **deployment**. The long `AKfyc…` part of the URL 
 - **Never run `clasp deploy` at all.** In clasp 3 it is an alias of `create-deployment`. `deploy -i <id>` still updates a deployment, but one forgotten `-i` creates a new one. Use `update-deployment` (alias `redeploy`), always with the deployment ID.
 - To ship new code, push it, then update **that** deployment. The address stays the same.
 
+All commands use clasp 3.4.1 (`npx @google/clasp@3.4.1`): `update-deployment` copies its `--description` onto the version it creates, which the rollback below relies on to find each version's commit.
+
 ## Connect clasp to the live relay (once per computer)
 
 This binds clasp to the relay that already exists. To build a new relay from scratch, follow "Build a new relay" in `w4h-docs/dev/pilot-mail-relay-runbook.md`.
 
-1. Turn on the Apps Script API: <https://script.google.com/home/usersettings>.
-2. Sign in as the **W4H Gmail account that owns the Sheet**. The web app runs as the account that deploys it (`executeAs: USER_DEPLOYING`), so an update from another account can start sending as that account.
+1. Signed in to the browser as the **W4H Gmail account that owns the Sheet**, turn on the Apps Script API: <https://script.google.com/home/usersettings>. The web app runs as the account that deploys it (`executeAs: USER_DEPLOYING`), so an update from another account can start sending as that account.
+2. Sign clasp in as that same account:
 
    ```bash
    cd apps-script/mail-relay
-   npx @google/clasp@3 login
-   npx @google/clasp@3 show-authorized-user   # must name the W4H Gmail account
+   npx @google/clasp@3.4.1 login
+   npx @google/clasp@3.4.1 show-authorized-user   # You are logged in as <the W4H Gmail account>.
+   OWNER=<the W4H Gmail address>                  # the ship and rollback steps check it
    ```
 
-3. Bind this folder to the live script. The script ID is in the Sheet: **Extensions → Apps Script → Project Settings → Script ID**.
+3. Bind this folder to the live script. The script ID is in the Sheet: **Extensions → Apps Script → Project Settings → Script ID**. The deployment ID (`K_ID`) is the `AKfyc…` part of a kit's `W4H_MAIL_RELAY_URL`, or **Deploy → Manage deployments → Deployment ID** in the editor.
 
    ```bash
    cp .clasp.json.example .clasp.json   # put the script ID in it; .clasp.json is git-ignored
    KIT_ENV=<path to a tester kit's .env>
-   K_ID=$(grep ^W4H_MAIL_RELAY_URL= "$KIT_ENV" | cut -d= -f2 | sed -E 's#.*/s/([^/]+)/exec#\1#')
+   K_ID=$(grep ^W4H_MAIL_RELAY_URL= "$KIT_ENV" | cut -d= -f2 | tr -d '\r"' | sed -E 's#.*/s/([^/]+)/exec.*#\1#')
    : "${K_ID:?K_ID is empty: check KIT_ENV}"
-   npx @google/clasp@3 list-deployments | grep -F "$K_ID"   # must print the kits' deployment; stop if it prints nothing
+   npx @google/clasp@3.4.1 list-deployments | grep -F "$K_ID"   # must print the kits' deployment; stop if it prints nothing
    ```
+
+   `list-deployments` also prints a `@HEAD` line: the editor's test deployment, with another ID. It is not a duplicate. Never use its ID and never remove it.
 
 ## Ship a change
 
-Only from a merged commit, so the deployment names the code that is live. Run every command from `apps-script/mail-relay` (`cd apps-script/mail-relay`), with `K_ID` set as in step 3 above (set it again in a new terminal). `.clasp.json` is git-ignored, so it exists in one checkout only: if you check out the merged commit in a fresh clone or worktree, copy `.clasp.json` into its `apps-script/mail-relay` first.
+Only from a merged commit, so the deployment names the code that is live. Run every command from `apps-script/mail-relay` (`cd apps-script/mail-relay`), with `OWNER` and `K_ID` set as in *Connect clasp* (set them again in a new terminal). `.clasp.json` is git-ignored, so it exists in one checkout only: if you check out the merged commit in a fresh clone or worktree, copy `.clasp.json` into its `apps-script/mail-relay` first.
+
+Ship the relay before any install gets an API build that relies on it. The API's retry needs a relay that knows `request_id` (2026-12-02.2 or later); an older relay would send a retried message twice.
 
 1. Bump `RELAY_VERSION` in `Code.gs` (`yyyy-mm-dd.n`) and run `npm test` from the repo root. After the PR is merged, check out the merged commit. `git status --porcelain` must print nothing: `push` sends the files on disk, while the deployment's description names `HEAD`.
 2. Find the commit that is live now:
 
    ```bash
-   npx @google/clasp@3 list-deployments   # the line with $K_ID reads: <ID> @<version> - w4h-api@<sha>
+   npx @google/clasp@3.4.1 list-deployments | grep -F "$K_ID"   # - <ID> @<version> - w4h-api@<sha>
    ```
 
    Note the `<sha>` and the version number. The live code is still the one from before clasp when the description reads `w4h-docker@2ac192c` (a rollback to it), or names no commit at all (blank, or typed in the web editor) on a deployment never updated with clasp. Then use the second block of step 3.
 3. **Check that the live script has no edits that are not in git**, before **every** push. A push replaces the whole script, so an edit made in the web editor would be lost. Pull the live script into a temp folder and compare it with the files of the live commit:
 
    ```bash
-   SHA=<sha from step 2>
+   SHA=<sha from step 2>; : "${SHA:?set SHA}"
    BASE=$(mktemp -d); PULLED=$(mktemp -d)
    for f in Code.gs appsscript.json; do git show "$SHA:apps-script/mail-relay/$f" > "$BASE/$f"; done
-   cp .clasp.json "$PULLED/" && (cd "$PULLED" && npx @google/clasp@3 pull)
-   diff -r -x .clasp.json "$BASE" "$PULLED"   # no output means no drift
+   cp .clasp.json "$PULLED/" && (cd "$PULLED" && npx @google/clasp@3.4.1 pull) && test -s "$PULLED/Code.gs" \
+     && diff -r -x .clasp.json "$BASE" "$PULLED" && echo NO-DRIFT
    ```
 
-   Any output stops the push. A changed line is a web-editor edit; so is a changed `appsscript.json`, which can add a permission that every install would wait on. `Only in <PULLED folder>` is a file that exists only in the live script, and the push would delete it. `Only in <BASE folder>` is a file the live script lacks, and the push adds it. Bring the edit into `Code.gs` through a PR, or agree to drop it, then start again.
+   Anything but `NO-DRIFT` stops the push. A changed line is a web-editor edit; so is a changed `appsscript.json`, which can add a permission that every install would wait on. `Only in <PULLED folder>` is a file that exists only in the live script, and the push would delete it. Bring the edit into `Code.gs` through a PR, or agree to drop it, then start again. If the pull itself failed (not signed in, Apps Script API off), `NO-DRIFT` is not printed either.
 
    When the live code is from before clasp, no `w4h-api` commit holds it. It is the code the pilot started with, in w4h-docker commit `2ac192c`:
 
    ```bash
    BASE=$(mktemp -d); PULLED=$(mktemp -d)
    for f in Code.gs appsscript.json; do git -C <your w4h-docker clone> show "2ac192c:mail-relay/apps-script/$f" > "$BASE/$f"; done
-   cp .clasp.json "$PULLED/" && (cd "$PULLED" && npx @google/clasp@3 pull)
-   diff -r -x .clasp.json "$BASE" "$PULLED"   # no output means no drift
+   cp .clasp.json "$PULLED/" && (cd "$PULLED" && npx @google/clasp@3.4.1 pull) && test -s "$PULLED/Code.gs" \
+     && diff -r -x .clasp.json "$BASE" "$PULLED" && echo NO-DRIFT
    ```
 
-4. Push and update the live deployment:
+   That code was pasted in the web editor, so a difference in whitespace only (`diff -rwB` prints nothing) is not an edit.
+4. Push and update the live deployment, every step chained: any failure stops the rest, and `SHIPPED` is not printed.
 
    ```bash
-   npx @google/clasp@3 show-authorized-user   # the W4H Gmail account
-   npx @google/clasp@3 push -f
-   npx @google/clasp@3 update-deployment "$K_ID" --description "w4h-api@$(git rev-parse --short HEAD)"
-   npx @google/clasp@3 list-deployments | grep -F "$K_ID"   # same ID, higher version number, the new description
-   curl -sL "https://script.google.com/macros/s/$K_ID/exec"   # {"ok":true,"service":"w4h-mail-relay","version":"<new RELAY_VERSION>"}
+   V=$(sed -nE "s/^var RELAY_VERSION = '([^']+)';/\1/p" Code.gs)
+   npx @google/clasp@3.4.1 show-authorized-user | grep -qiF "$OWNER" \
+     && npx @google/clasp@3.4.1 push -f \
+     && npx @google/clasp@3.4.1 update-deployment "$K_ID" --description "w4h-api@$(git rev-parse --short HEAD)" \
+     && curl -fsSL "https://script.google.com/macros/s/$K_ID/exec" | grep -F "\"version\":\"$V\"" && echo SHIPPED
+   npx @google/clasp@3.4.1 list-deployments | grep -F "$K_ID"   # same ID, higher version number, the new description
    ```
 
-   If `push` worked but `update-deployment` failed, run `update-deployment` again before anything else. Until it works, the script's code is ahead of what the address serves, and the next drift check would report it.
-5. Send one real message from a pilot install that uses W4H mail (Profile → Email → Send test, which is `POST /config/mailer-test` with no SMTP fields). The newest **Log** row reads `sent` with that tester's id.
+   If `push` worked but `update-deployment` failed, run `update-deployment` again before anything else. Until it works, the script's code is ahead of what the address serves, and the next drift check would report it. If only the `curl` failed, wait 10 s and repeat it.
+5. In the Sheet, choose **W4H relay → Set up sheets**. It rewrites the **Log** header, so new columns get their names; it changes nothing else.
+6. Send one real message from a pilot install that uses W4H mail (Profile → Email → Send test, which is `POST /config/mailer-test` with no SMTP fields). The recipient must be on **Allowed**. The newest **Log** row reads `sent` with that tester's id.
 
-`npx @google/clasp@3 status` lists what a push sends: only `Code.gs` and `appsscript.json`.
+`npx @google/clasp@3.4.1 status` lists what a push sends: only `Code.gs` and `appsscript.json`.
 
-**Shipping `2026-12-02.1` (the first clasp ship).** It keeps each tester's daily count in one Script Property, `usage:<tester id>` = `<UTC day>:<recipients>`, instead of one new property per tester per day. Every tester's count starts again from 0 that day. The old `usage:<yyyy-mm-dd>:<tester id>` properties are no longer read; delete them under **Project Settings → Script Properties** when convenient.
+**Shipping `2026-12-02.2` (the first clasp ship).** Ship it before any install gets the API build that sends `request_id` and retries. It keeps two Script Properties per tester instead of one per tester per day, so every tester's count starts again from 0 that day. The old `usage:<yyyy-mm-dd>:<tester id>` properties are no longer read: delete them under **Project Settings → Script Properties** when convenient. Step 5 names the two new Log columns; earlier rows keep 6 columns. Tester ids issued by the old relay could be stored as numbers (right-aligned in **Testers** column A, or missing a leading zero); those tokens always answer 401, so reissue them.
+
+## Try a change on a scratch Sheet (optional)
+
+A throwaway Sheet created by clasp has its own script, deployment and URL, and no tester tokens. Creating and deleting its deployment is fine: the rules above are for the live relay. Run this in a temp folder, never in `apps-script/mail-relay`:
+
+```bash
+API=<your w4h-api checkout>/apps-script/mail-relay
+T=$(mktemp -d) && cd "$T" && mkdir push
+npx @google/clasp@3.4.1 create-script --type sheets --title "W4H relay scratch - delete me"   # prints the Sheet URL
+ID=$(jq -r .scriptId .clasp.json)
+cp "$API"/{Code.gs,appsscript.json,.claspignore} push/ && jq --arg id "$ID" '.scriptId=$id' "$API/.clasp.json.example" > push/.clasp.json
+cd push && npx @google/clasp@3.4.1 push -f                         # replaces the new script's default file
+npx @google/clasp@3.4.1 create-deployment --description scratch   # scratch only
+npx @google/clasp@3.4.1 list-deployments                           # the @1 line's ID gives https://script.google.com/macros/s/<ID>/exec
+```
+
+In the scratch Sheet: **W4H relay → Set up sheets** (approve), then **Issue token for a tester…**. Post to its URL with `curl -sSL -H 'content-type: application/json' --data-binary @request.json <URL>` (no `-X POST`: curl must turn the 302 into a GET), and read its **Log**. Trash the Sheet when done; that ends its script and URL.
 
 ## Roll back
 
-If installs fail after an update, the deployment can serve an earlier saved version again. The address stays the same.
+If installs fail after an update, the deployment can serve an earlier saved version again. The address stays the same. Run every command from `apps-script/mail-relay`, with `OWNER` and `K_ID` set.
+
+Rolling back to a version before `2026-12-02.2` turns off the duplicate check while installs with the newer API still retry, so a lost answer can then send a message twice. That version also writes 6-column Log rows under the 8-column header.
 
 1. `curl` the kit URL and check **Executions** in Apps Script. A page that is not JSON, or an error there, confirms the new version is the problem.
 2. Find the version before the broken one. `list-versions` shows each version with its `w4h-api@<sha>` description:
 
    ```bash
-   npx @google/clasp@3 list-deployments | grep -F "$K_ID"   # the version now served
-   npx @google/clasp@3 list-versions
+   npx @google/clasp@3.4.1 list-deployments | grep -F "$K_ID"   # the version now served, and its commit (the broken one)
+   npx @google/clasp@3.4.1 list-versions
    ```
 
 3. Point the same deployment at it, with that version's commit as the description:
 
    ```bash
-   SHA=<sha of that version>
-   npx @google/clasp@3 update-deployment "$K_ID" -V <previous version number> --description "w4h-api@$SHA"
-   curl -sL "https://script.google.com/macros/s/$K_ID/exec"   # shows the earlier RELAY_VERSION
+   SHA=<sha of that version>; : "${SHA:?set SHA}"
+   npx @google/clasp@3.4.1 update-deployment "$K_ID" -V <previous version number> --description "w4h-api@$SHA" \
+     && curl -fsSL "https://script.google.com/macros/s/$K_ID/exec"; echo   # the earlier RELAY_VERSION
    ```
 
-4. Push that commit's files back too. A rollback only changes what the address serves. The script's own code is still the broken version, and that code is what the Sheet's **W4H relay** menu runs (issue and revoke tokens) and what the next drift check pulls:
+   Code from before the first clasp ship (`w4h-docker@2ac192c`) answers `{"ok":true,"service":"w4h-mail-relay"}` with no `version`.
+4. Push that commit's files back too. A rollback only changes what the address serves. The script's own code is still the broken version, and that code is what the Sheet's **W4H relay** menu runs (issue and revoke tokens) and what the next drift check pulls. First check that nobody fixed the script in the web editor during the incident: the push would overwrite it.
 
    ```bash
-   OLD=$(mktemp -d)
+   BROKEN=<sha of the broken version, from step 2>; : "${BROKEN:?set BROKEN}"
+   BASE=$(mktemp -d); PULLED=$(mktemp -d)
+   for f in Code.gs appsscript.json; do git show "$BROKEN:apps-script/mail-relay/$f" > "$BASE/$f"; done
+   cp .clasp.json "$PULLED/" && (cd "$PULLED" && npx @google/clasp@3.4.1 pull) && test -s "$PULLED/Code.gs" \
+     && diff -r -x .clasp.json "$BASE" "$PULLED" && echo NO-DRIFT   # anything else: keep $PULLED and bring the edit into git first
+
+   OLD=$(mktemp -d)   # the files of the version you rolled back to ($SHA from step 3)
    for f in Code.gs appsscript.json; do git show "$SHA:apps-script/mail-relay/$f" > "$OLD/$f"; done
-   cp .clasp.json .claspignore "$OLD/" && (cd "$OLD" && npx @google/clasp@3 push -f)
+   cp .clasp.json .claspignore "$OLD/" && npx @google/clasp@3.4.1 show-authorized-user | grep -qiF "$OWNER" \
+     && (cd "$OLD" && npx @google/clasp@3.4.1 push -f) && echo PUSHED-BACK
    ```
 
    To roll back to the version from before the first clasp ship, which has no `w4h-api@` description, take the files from w4h-docker commit `2ac192c` (`git -C <your w4h-docker clone> show "2ac192c:mail-relay/apps-script/$f"`) and pass `--description "w4h-docker@2ac192c"` in step 3.
