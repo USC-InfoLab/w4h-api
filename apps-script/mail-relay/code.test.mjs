@@ -50,7 +50,7 @@ const sentBefore = sent.length;
 state.lockBusy = true; ok(post({ ...base, token: tokA }).status === 503 && logged() === 'busy', 'busy lock: 503, logged'); state.lockBusy = false;
 ok(sent.length === sentBefore, 'nothing sent while busy');
 state.propsThrow = true;
-ok(post({ ...base, token: tokA }).ok === true && sent.length === sentBefore + 1 && logged() === 'sent', 'sent, usage not recorded: answer stays ok');
+ok(post({ ...base, token: tokA }).ok === true && sent.length === sentBefore + 1 && logged() === 'sent_unrecorded', 'sent, usage not recorded: answer stays ok, Log says sent_unrecorded');
 state.propsThrow = false;
 sheets.Log.failWrites = true;
 ok(post({ ...base, token: tokA }).ok === true, 'sent, Log not written: answer stays ok');
@@ -67,7 +67,7 @@ ok(!logText.includes('654321') && !logText.includes('sign-in') && !logText.inclu
   const r = loadRelay();
   const L = r.sheets;
   r.ctx.setupSheets();
-  L.Log.rows[0] = ['time', 'tester_id', 'outcome', 'recipients', 'domains', 'attachments']; // a Log from 2026-12-02.1
+  L.Log.rows[0] = ['time', 'tester_id', 'outcome', 'recipients', 'domains', 'attachments']; // every version before 2026-12-02.2, incl. the live Log
   r.ctx.setupSheets();
   ok(JSON.stringify(L.Log.rows[0]) === JSON.stringify([...r.ctx.LOG_HEADERS]) && L.Log.rows[0].length === 8, 'Set up sheets relabels an older Log header');
   const tok = r.ctx.issueToken('T'); const tok2 = r.ctx.issueToken('U');
@@ -90,7 +90,7 @@ ok(!logText.includes('654321') && !logText.includes('sign-in') && !logText.inclu
   ok(again.ok && again.duplicate === true && 'message_id' in again && r.sent.length === 1, 'repeated request_id: ok, duplicate, not sent again');
   ok(row().outcome === 'duplicate' && row().used === 1 && r.props.get('usage:' + id).endsWith(':1'), 'duplicate: logged, not counted');
   ok(r.post({ ...m, token: tok2, request_id: rid(2) }).ok && r.sent.length === 2, 'request ids are per tester');
-  ok(r.post({ ...m }).ok && row().rid === '' && row().used === 2, 'no request_id: sent and counted, never a duplicate');
+  ok(r.post({ ...m }).ok && row().rid === '' && row().used === 2, 'no request_id: sent and counted');
 
   L.Testers.rows.find((v) => v[0] === id)[3] = 3;
   ok(r.post({ ...m, request_id: rid(3) }).ok && row().used === 3, 'third recipient of 3');
@@ -114,6 +114,25 @@ ok(!logText.includes('654321') && !logText.includes('sign-in') && !logText.inclu
   r.state.propsReadThrow = false;
   ok(e500.ok === false && e500.status === 500 && /try again/.test(e500.error) && L.Log.rows.length === rows && r.sent.length === sentN, '500: JSON answer, nothing sent, no Log row');
   ok(r.post({ ...m, request_id: rid(41) }).ok && r.sent.length === sentN + 1, 'the retry after a 500 sends');
+  const n0 = r.sent.length;
+  ok(r.post({ ...m }).ok && !r.post({ ...m }).duplicate && r.sent.length === n0 + 2, 'no request_id: a repeat is sent again, never a duplicate');
+  for (const bad of ['=HYPERLINK("x")', 'a b c d e f g h']) {
+    const before = r.props.get('sent:' + id);
+    ok(r.post({ ...m, request_id: bad }).ok && row().rid === '' && r.props.get('sent:' + id) === before, `request_id ${JSON.stringify(bad)}: ignored, not logged, not kept`);
+  }
+  r.state.sendThrows = true;
+  ok(r.post({ ...m, request_id: rid(90) }).status === 502 && row().outcome === 'send_error', 'send_error: 502');
+  r.state.sendThrows = false;
+  const sentNow = r.sent.length;
+  const again90 = r.post({ ...m, request_id: rid(90) });
+  ok(again90.ok && !again90.duplicate && r.sent.length === sentNow + 1, 'retry after a send_error sends: only a send records the id');
+  r.state.onLock = () => { const inner = r.post({ ...m, request_id: rid(91) }); ok(inner.ok && !inner.duplicate, 'first of two concurrent attempts sends'); };
+  const second = r.post({ ...m, request_id: rid(91) });
+  ok(second.duplicate === true && r.sent.length === sentNow + 2, 'an attempt that waited for the lock sees the other one\'s send: duplicate, one mail');
+  const logTab = L.Log; delete L.Log; // the Log tab renamed or deleted
+  r.post({ ...m, request_id: rid(92) });
+  ok(r.errors.some((e) => e.includes('no Log tab') && e.includes(rid(92)) && e.includes('"sent"')), 'no Log tab: the full row goes to Executions');
+  L.Log = logTab;
   ok(L.Log.rows.slice(1).every((v) => v.length === 8), 'every Log row has the 8 columns');
   L.Log.failWrites = true; r.post({ ...m, request_id: rid(42) }); L.Log.failWrites = false;
   ok(r.errors.some((e) => e.includes('"sent"') && e.includes(rid(42))), 'a Log row that cannot be written goes to Executions in full');

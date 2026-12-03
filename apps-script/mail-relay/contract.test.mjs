@@ -1,5 +1,6 @@
-// The API's relay client (lib/mailer.js) against the real Code.gs, joined by a fetch stub that
-// hands each request to doPost the way an Apps Script web app receives it. Sends nothing.
+// The API's relay client (lib/mailer.js) against the real Code.gs, joined by a fetch stub or by a
+// local HTTP server that answers like script.google.com (302, then GET), handing each request to
+// doPost the way an Apps Script web app receives it. Sends nothing.
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadRelay } from './gas-mock.mjs';

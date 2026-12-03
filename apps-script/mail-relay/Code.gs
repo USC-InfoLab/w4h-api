@@ -14,8 +14,9 @@
  * Request (POST, JSON): { token, request_id?, to, subject, text?, html?, reply_to?,
  *                         attachments?: [{ filename, content_type, content_base64 }] }
  * Answer (always HTTP 200 from Apps Script): { ok: true, message_id: null } or { ok: false, status, error }.
- * The API counts a send only when `message_id` is present, so keep the key. A request_id this tester
- * already sent is answered { ok: true, message_id: null, duplicate: true } and not sent again.
+ * The API counts a send only when `message_id` is present, so keep the key. A request_id (8-64 of
+ * A-Z a-z 0-9 _ -; any other value is ignored) among this tester's last 20 sent is answered
+ * { ok: true, message_id: null, duplicate: true } and not sent again.
  * GET answers { ok: true, service, version }.
  */
 
@@ -126,8 +127,8 @@ function issueToken(name) {
   setupSheets();
   var existing = testerRows().map(function (t) { return t.id; });
   var id;
-  // Sheets stores an id that reads as a number (01234567, 12345e67) as a number, and String() of it
-  // is no longer the id, so that token would never match: every id gets one of a-d or f.
+  // Sheets stores an id that reads as a number as a number, and for some (01234567, 12345e67)
+  // String() no longer gives the id back, so that token would never match: every id gets one of a-d or f.
   do { id = randomHex(8); } while (existing.indexOf(id) !== -1 || !/[a-df]/.test(id));
   var secret = randomHex(48);
   SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TESTERS).appendRow([
@@ -246,21 +247,21 @@ function validateMessage(body, tester) {
  * written must not change the answer.
  */
 function logRow(outcome, entry) {
+  var to = entry.to || [];
+  // Only domains of well-formed addresses: anything else could be text (or a formula) the tester typed.
+  var domains = to.map(function (a) { var m = EMAIL_RE.exec(String(a)); return m ? m[1].toLowerCase() : ''; })
+    .filter(function (d, i, arr) { return d && arr.indexOf(d) === i; });
+  var row = [
+    new Date().toISOString(), entry.testerId || '', outcome, to.length, domains.join(' '),
+    entry.attachments || 0, entry.requestId || '', entry.used === undefined ? '' : entry.used,
+  ];
   try {
     var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_LOG);
-    if (!sheet) return;
-    var to = entry.to || [];
-    // Only domains of well-formed addresses: anything else could be text (or a formula) the tester typed.
-    var domains = to.map(function (a) { var m = EMAIL_RE.exec(String(a)); return m ? m[1].toLowerCase() : ''; })
-      .filter(function (d, i, arr) { return d && arr.indexOf(d) === i; });
-    var row = [
-      new Date().toISOString(), entry.testerId || '', outcome, to.length, domains.join(' '),
-      entry.attachments || 0, entry.requestId || '', entry.used === undefined ? '' : entry.used,
-    ];
+    if (!sheet) throw new Error('no ' + SHEET_LOG + ' tab');
     sheet.appendRow(row);
   } catch (e) {
     // The row goes to Executions instead, so it can be copied into the Log by hand.
-    console.error('W4H relay: could not write the Log row ' + JSON.stringify(row || outcome) + ': ' + e);
+    console.error('W4H relay: could not write the Log row ' + JSON.stringify(row) + ': ' + e);
   }
 }
 
@@ -304,7 +305,8 @@ function handleSend(body) {
     var recent = String(props.getProperty(sentKey) || '').split(' ').filter(String);
     // A retry of a request that was sent (its answer was lost): answer ok again, send and count nothing.
     // Checked before the limits, so a retry of the day's last allowed message is not refused.
-    // Checked before validation too: a retry stays a duplicate even if the Sheet changed in between.
+    // Checked before validation too: a retry stays a duplicate even if the Allowed list or the tester's
+    // extras changed in between (a revoked token still gets 401).
     if (requestId && recent.indexOf(requestId) !== -1) {
       logRow('duplicate', entry);
       return { ok: true, message_id: null, duplicate: true };
@@ -339,13 +341,15 @@ function handleSend(body) {
     var update = {};
     update[usageKey] = day + ':' + entry.used;
     if (requestId) update[sentKey] = [requestId].concat(recent).slice(0, 20).join(' ');
+    var outcome = 'sent';
     try {
       props.setProperties(update);
     } catch (e) {
       // ponytail: usage and this request id go unrecorded, so a retry of it would send again; rare (a Properties outage).
       console.error('W4H relay: sent, but could not record usage for ' + tester.id + ': ' + e);
+      outcome = 'sent_unrecorded';
     }
-    logRow('sent', entry);
+    logRow(outcome, entry);
     return { ok: true, message_id: null };
   } finally {
     lock.releaseLock();
@@ -362,7 +366,8 @@ function doPost(e) {
   try {
     return json(handleSend(body));
   } catch (err) {
-    // Not logged in the Sheet; Executions has the stack. Nothing was sent: every step after the send is guarded.
+    // Not logged in the Sheet; Executions has the stack. Nothing was sent: every step after the send is
+    // guarded, except releaseLock (if it threw after a send, the retry is answered as a duplicate).
     console.error('W4H relay: ' + (err && err.stack || err));
     return json(fail(500, 'The relay hit an internal error; try again in a minute'));
   }
