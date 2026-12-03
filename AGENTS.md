@@ -382,6 +382,8 @@ Use `w4h-repos.code-workspace` when a single feature spans API + app + docs.
 
 **Before cross-repo work:** read the target repository's `AGENTS.md` and any applicable nested instructions before investigating or editing it. Consult the documented service ports before proposing port changes.
 
+**Participant data:** do not search for, list, open, extract or copy real participant data without the user's explicit consent for that specific path. That covers wearable exports, Empatica Cloud zips and Avro, Google Drive, OneDrive and Downloads folders, and `ds_*` tables in databases other than `w4h-sample`. Finding a file is not consent to read it. Use the synthetic fixtures and `w4h-sample` by default. If real files are needed, ask for the path and say what will be read (for example schema and row counts only) before touching it.
+
 **Cross-repo changes:** `w4h-api` first (regenerate `API_INDEX.md`), then `w4h-app`, then `w4h-docs`. Catalog rows are seeded in `w4h-api/data/schema.sql`. Start at `w4h-docs/dev/mvp.md` and `w4h-docs/dev/ADR-README.md` for decisions, and `w4h-docs/dev/developer-setup.md` for local setup, getting an API key, test personas, troubleshooting, per-repo test commands, default branches and a glossary. Do not commit or push unless asked; never commit `.env` files, API keys or participant data.
 
 <!-- END w4h-system-overview -->

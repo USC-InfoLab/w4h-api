@@ -1201,8 +1201,10 @@ async function getUsage(req, res) {
 
 /**
  * GET /config/audit-log — HIPAA audit ledger (H-11 / ADR-011).
- * Super admin: unscoped. Admin: pass project_id (own study only).
- * Query: days|from&to, action, resource_type, user_id, q, project_id, page, limit, format=json|csv
+ * Super admin: unscoped. Team admin of the project's team: pass project_id.
+ * Project owners do not browse the raw ledger (ADR-004, H-09b: IRB access report instead).
+ * Query: days|from&to, action, resource_type, user_id, q, project_id, include_audit_views,
+ *        page, limit, format=json|csv
  */
 async function canReadProjectAudit(user, projectRef) {
   if (!user || !projectRef) return null;
@@ -1222,11 +1224,6 @@ async function canReadProjectAudit(user, projectRef) {
     );
     if (tm.rows[0]?.role === 'team_admin') return row;
   }
-  const mem = await query(
-    `SELECT role FROM w4h.project_members WHERE project_id = $1::uuid AND user_id = $2`,
-    [row.id, user.id]
-  );
-  if (mem.rows[0]?.role === 'owner') return row;
   return null;
 }
 
@@ -1276,6 +1273,10 @@ async function getAuditLog(req, res) {
     if (action) {
       params.push(action);
       where.push(`a.action = $${params.length}`);
+    } else if (!['1', 'true'].includes(String(req.query.include_audit_views || '').toLowerCase())) {
+      // Opening or exporting this page writes audit.view / audit.export rows; hide them by
+      // default so they do not drown the access events. Filter by action to see them.
+      where.push(`a.action NOT IN ('audit.view', 'audit.export')`);
     }
     if (resourceType) {
       params.push(resourceType);

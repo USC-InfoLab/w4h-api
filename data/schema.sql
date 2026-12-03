@@ -354,7 +354,7 @@ VALUES
   (
     'w4h-fitbit-csv-file-importer',
     'usc-infolab',
-    'Fitbit CSV file importer',
+    'Fitbit — CSV export',
     'Import user-supplied Fitbit CSV files. Notebook has a file chooser; in-app Run currently loads the sibling w4h-sample-fitbit-csv files so results can be compared with the catalogued Fitbit sample importer.',
     'notebook',
     ARRAY['notebook', 'cli']::text[],
@@ -367,7 +367,7 @@ VALUES
   (
     'w4h-glucose-monitor-csv-file-importer',
     'usc-infolab',
-    'Glucose monitor CSV file importer',
+    'Glucose monitor — Dexcom Clarity or LibreLink CSV',
     'Import user-supplied Dexcom Clarity and FreeStyle LibreLink CSV exports via the API. Notebook file chooser; in-app Run uses synthetic fixtures from the repo (Kaggle column layouts cited in README, not bundled).',
     'notebook',
     ARRAY['notebook', 'cli']::text[],
@@ -380,7 +380,7 @@ VALUES
   (
     'w4h-data-recorder-csv-file-importer',
     'usc-infolab',
-    'Data recorder CSV file importer',
+    'Empatica E4 — E4 Connect or research CSVs (device discontinued 2025)',
     'Import user-supplied Empatica E4 exports: E4 Connect (headerless unix t0 + Hz), per-signal and merged research CSVs (nurse-stress, GalaxyPPG, pain-prediction). Notebook file chooser; in-app Run uses synthetic fixtures.',
     'notebook',
     ARRAY['notebook', 'cli']::text[],
@@ -393,7 +393,7 @@ VALUES
   (
     'w4h-embraceplus-csv-file-importer',
     'usc-infolab',
-    'EmbracePlus CSV file importer',
+    'Empatica EmbracePlus — Empatica Cloud download',
     'Import Empatica EmbracePlus Cloud per-minute biomarker CSVs (aggregated_per_minute under participant_data). Not E4 Connect and not Avro raw. Notebook file chooser; in-app Run uses synthetic Cloud-tree fixtures.',
     'notebook',
     ARRAY['notebook', 'cli']::text[],

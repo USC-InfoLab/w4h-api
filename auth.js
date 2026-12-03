@@ -87,6 +87,7 @@ const authenticate = function (req, res, next) {
           return res.sendStatus(403);
         }
         req.user = user;
+        req.authVia = 'jwt';
         next();
       })
       .catch((e) => {
