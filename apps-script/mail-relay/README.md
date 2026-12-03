@@ -19,7 +19,7 @@ The container relay in `w4h-docker/mail-relay/` has the same contract, except th
 2. `Code.gs` checks the token against **Testers**, takes the script lock (10 s at most, else 503 `busy`), and answers a `request_id` it already sent for this tester as sent, without sending again (`duplicate`). Then it checks the recipients and the message, the tester's `daily_limit` and Gmail's quota, and sends as the W4H account.
 3. Every attempt adds one **Log** row: `time`, `tester_id`, `outcome`, `recipients`, `domains`, `attachments`, `request_id`, `used_today`. Never subjects, bodies or addresses. Bad JSON (400) and internal errors (500) add none; **Executions** has the 500's stack.
 4. Two Script Properties per tester, written together after a send only: `usage:<tester id>` = `<UTC day>:<recipients>` (the daily count) and `sent:<tester id>` = the tester's last 20 sent request ids (the duplicate check).
-5. The API retries once, `/exec` only, when a second attempt cannot send twice: no connection, a dropped connection, the relay's 500 or 503, or a page that is not its JSON. Not after `send_error` (502), a refusal (4xx) or the 30 s timeout, which tells the user the message may still arrive.
+5. The API retries once, `/exec` only, after no connection, a dropped connection, the relay's 500 or 503, or a page that is not its JSON. If the first attempt did send, the duplicate check answers the retry without sending again. The one gap: a send the relay could not record (`sent_unrecorded`, or Apps Script cut off between sending and recording) can go out twice. No retry after `send_error` (502), a refusal (4xx) or the 30 s timeout, which tells the user the message may still arrive.
 
 Log outcomes: `sent`, `sent_unrecorded` (sent, but the daily count and request id could not be saved), `duplicate`, `unauthorized` (401, no tester id), `rejected_400`, `rejected_403`, `rejected_413`, `busy` (503), `rate_limited` (429, the tester's limit), `gmail_quota` (429, Gmail's daily quota), `send_error` (502).
 
@@ -102,6 +102,7 @@ Ship the relay before any install gets an API build that relies on it. The API's
 
    ```bash
    V=$(sed -nE "s/^var RELAY_VERSION = '([^']+)';/\1/p" Code.gs)
+   : "${OWNER:?set OWNER}" "${K_ID:?set K_ID}" "${V:?no RELAY_VERSION in Code.gs}"
    npx @google/clasp@3.4.1 show-authorized-user | grep -qiF "$OWNER" \
      && npx @google/clasp@3.4.1 push -f \
      && npx @google/clasp@3.4.1 update-deployment "$K_ID" --description "w4h-api@$(git rev-parse --short HEAD)" \
@@ -151,7 +152,7 @@ Rolling back to a version before `2026-12-02.2` turns off the duplicate check wh
 3. Point the same deployment at it, with that version's commit as the description:
 
    ```bash
-   SHA=<sha of that version>; : "${SHA:?set SHA}"
+   SHA=<sha of that version>; : "${SHA:?set SHA}" "${K_ID:?set K_ID}"
    npx @google/clasp@3.4.1 update-deployment "$K_ID" -V <previous version number> --description "w4h-api@$SHA" \
      && curl -fsSL "https://script.google.com/macros/s/$K_ID/exec"; echo   # the earlier RELAY_VERSION
    ```
@@ -166,6 +167,7 @@ Rolling back to a version before `2026-12-02.2` turns off the duplicate check wh
    cp .clasp.json "$PULLED/" && (cd "$PULLED" && npx @google/clasp@3.4.1 pull) && test -s "$PULLED/Code.gs" \
      && diff -r -x .clasp.json "$BASE" "$PULLED" && echo NO-DRIFT   # anything else: keep $PULLED and bring the edit into git first
 
+   : "${OWNER:?set OWNER}" "${SHA:?set SHA as in step 3}"
    OLD=$(mktemp -d)   # the files of the version you rolled back to ($SHA from step 3)
    for f in Code.gs appsscript.json; do git show "$SHA:apps-script/mail-relay/$f" > "$OLD/$f"; done
    cp .clasp.json .claspignore "$OLD/" && npx @google/clasp@3.4.1 show-authorized-user | grep -qiF "$OWNER" \
