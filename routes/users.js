@@ -1584,8 +1584,9 @@ async function sendLoginCode(req, res) {
       [user.id, codeHash, String(LOGIN_CODE_TTL_MINUTES)]
     );
 
+    let sent;
     try {
-      await sendMail({
+      sent = await sendMail({
         to: user.email,
         subject: 'Your W4H sign-in code',
         text: `Hello ${user.name || user.email},\n\nYour W4H sign-in code is: ${code}\n\nThis code expires in ${LOGIN_CODE_TTL_MINUTES} minutes. If you did not request it, ignore this email.\n`,
@@ -1594,7 +1595,11 @@ async function sendLoginCode(req, res) {
     } catch (mailError) {
       console.error('sendLoginCode mail error:', mailError);
       return res.status(502).json({
-        error: { message: 'Could not send email. Check SMTP settings or try signing in with your password.' }
+        error: {
+          message: mailError.code === 'W4H_RELAY'
+            ? `Could not send the sign-in code. ${mailError.message}`
+            : 'Could not send email. Check SMTP settings or try signing in with your password.'
+        }
       });
     }
 
@@ -1606,7 +1611,7 @@ async function sendLoginCode(req, res) {
 
     res.json({
       success: true,
-      message: `A sign-in code was sent to ${user.email}. It expires in ${LOGIN_CODE_TTL_MINUTES} minutes.`
+      message: `A sign-in code was sent to ${user.email}. It expires in ${LOGIN_CODE_TTL_MINUTES} minutes.${sent?.warning ? ` ${sent.warning}` : ''}`
     });
   } catch (error) {
     console.error('sendLoginCode error:', error);
