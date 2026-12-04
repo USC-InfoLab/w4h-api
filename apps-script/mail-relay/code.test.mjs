@@ -1,6 +1,7 @@
 // node apps-script/mail-relay/code.test.mjs — runs Code.gs against mocked Google services (sends nothing).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { loadRelay } from './gas-mock.mjs';
 
 const { ctx, sheets, sent, props, state, errors, post } = loadRelay();
@@ -89,6 +90,42 @@ ok(!logText.includes('654321') && !logText.includes('sign-in') && !logText.inclu
   ok(JSON.stringify(s.sheets.Log.rows) === JSON.stringify([['time', 'tester_id', 'outcome', 'recipients', 'domains', 'attachments']]), 'Log header, written once');
   s.sheets.Log.rows[0][0] = 'when'; s.ctx.setupSheets();
   ok(s.sheets.Log.rows[0][0] === 'when', 'an existing Log header is left alone');
+}
+// every refusal answers its reason and leaves one Log row with its outcome; nothing is sent
+{
+  const s = loadRelay();
+  s.ctx.setupSheets();
+  const tok = s.ctx.issueToken('T');
+  s.sheets.Testers.rows.at(-1)[3] = 1; // daily limit 1, so two recipients are over it
+  const files = (bytes) => [{ filename: 'big.bin', content_base64: Buffer.alloc(bytes).toString('base64') }];
+  const cases = [
+    [{ ...base }, 401, 'unauthorized', /Invalid or revoked relay token/],
+    [{ ...base, token: tok, to: 'x@ucla.edu' }, 403, 'rejected_403', /ucla\.edu.*allowed list/],
+    [{ ...base, token: tok, to: 'x@evilusc.edu' }, 403, 'rejected_403', /evilusc\.edu.*allowed list/],
+    [{ ...base, token: tok, subject: '' }, 400, 'rejected_400', /subject is required/],
+    [{ ...base, token: tok, attachments: files(8 * 1024 * 1024 + 1) }, 413, 'rejected_413', /too large/],
+    [{ ...base, token: tok, to: ['a@usc.edu', 'b@usc.edu'] }, 429, 'rate_limited', /Daily email limit reached/],
+  ];
+  for (const [body, status, outcome, re] of cases) {
+    const rows = s.sheets.Log.rows.length; const res = s.post(body); const row = s.sheets.Log.rows.at(-1);
+    ok(res.ok === false && res.status === status && re.test(res.error) && s.sheets.Log.rows.length === rows + 1 && row[2] === outcome && row.length === 6 && s.sent.length === 0, `${outcome} (${status}): reason and one Log row`);
+  }
+  ok(s.post({ ...base, token: tok, attachments: files(8 * 1024 * 1024) }).ok === true, 'exactly 8 MiB of attachments is accepted');
+}
+// a Testers row written by the live relay still authenticates, and issueToken stores the same hash
+{
+  const s = loadRelay();
+  s.ctx.setupSheets();
+  let secret; let digest;
+  for (let i = 0; ; i++) { // a digest with a byte below 0x10 (zero-padded) and one above 0x7f (signed in Apps Script)
+    secret = `live${i}`.padEnd(40, 'x');
+    digest = createHash('sha256').update(secret).digest();
+    if (digest.some((b) => b < 0x10) && digest.some((b) => b > 0x7f)) break;
+  }
+  s.sheets.Testers.appendRow(['abcdef12', 'Live', digest.toString('hex'), 30, true, '', '', '']);
+  ok(s.post({ ...base, token: 'w4hmr_abcdef12_' + secret }).ok === true, 'a Testers row written by the live relay still authenticates');
+  const issued = s.ctx.issueToken('New');
+  ok(s.sheets.Testers.rows.at(-1)[2] === createHash('sha256').update(issued.split('_')[2]).digest('hex'), 'issueToken stores the sha256 hex of the secret');
 }
 const manifest = JSON.parse(fs.readFileSync(new URL('./appsscript.json', import.meta.url), 'utf8'));
 ok(manifest.webapp.executeAs === 'USER_DEPLOYING' && manifest.webapp.access === 'ANYONE_ANONYMOUS', 'manifest keeps the web app open to the kits and running as the owner');
