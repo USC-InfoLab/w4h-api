@@ -6,17 +6,15 @@
  * W4H team manages lives in the Sheet:
  *   Testers  — one row per pilot install: id, name, token hash, daily limit, active, extra allowed
  *   Allowed  — recipient domains (usc.edu) or single addresses allowed for every install
- *   Log      — one row per attempt, except bad JSON and internal errors (LOG_HEADERS): time, tester id,
- *              outcome, recipient count, recipient domains, attachment count, request id, and the
- *              tester's recipients so far that UTC day. Never subjects, bodies or addresses.
+ *   Log      — one row per attempt: time, tester id, outcome, recipient count, recipient domains,
+ *              attachment count. Never subjects, bodies or addresses.
  * Menu "W4H relay" issues and revokes tokens. Edits to the Sheet apply to the next email.
  *
- * Request (POST, JSON): { token, request_id?, to, subject, text?, html?, reply_to?,
+ * Request (POST, JSON): { token, to, subject, text?, html?, reply_to?,
  *                         attachments?: [{ filename, content_type, content_base64 }] }
  * Answer (always HTTP 200 from Apps Script): { ok: true, message_id: null } or { ok: false, status, error }.
- * The API counts a send only when `message_id` is present, so keep the key. A request_id (8-64 of
- * A-Z a-z 0-9 _ -; any other value is ignored) among this tester's last 20 sent is answered
- * { ok: true, message_id: null, duplicate: true } and not sent again.
+ * The API counts a send only when `message_id` is present, so keep the key. Either answer may carry
+ * `warning`: a problem after the send or the refusal (the daily count or the Log row could not be written).
  * GET answers { ok: true, service, version }.
  */
 
@@ -24,7 +22,6 @@ var SHEET_TESTERS = 'Testers';
 var SHEET_ALLOWED = 'Allowed';
 var SHEET_LOG = 'Log';
 var TESTER_HEADERS = ['id', 'name', 'token_sha256', 'daily_limit', 'active', 'extra_allowed', 'created_at', 'revoked_at'];
-var LOG_HEADERS = ['time', 'tester_id', 'outcome', 'recipients', 'domains', 'attachments', 'request_id', 'used_today'];
 var DEFAULT_DAILY_LIMIT = 30;
 var MAX_RECIPIENTS = 10;
 var MAX_ATTACHMENTS = 5;
@@ -32,7 +29,7 @@ var MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 var SENDER_NAME = 'W4H Pilot';
 // Bump on every change (yyyy-mm-dd.n). GET on the /exec URL answers it, which shows the code a
 // deployment serves after `clasp update-deployment` (see README.md).
-var RELAY_VERSION = '2026-12-02.2';
+var RELAY_VERSION = '2026-12-03.1';
 
 // ---------------------------------------------------------------------------
 // Sheet setup and menu
@@ -61,10 +58,11 @@ function setupSheets() {
     allowed.appendRow(['usc.edu', 'All USC addresses, including subdomains such as med.usc.edu']);
     allowed.setFrozenRows(1);
   }
-  // Always (re)write the Log header: a Log made by an older version gets the newer columns' names.
   var log = ss.getSheetByName(SHEET_LOG) || ss.insertSheet(SHEET_LOG);
-  log.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]);
-  log.setFrozenRows(1);
+  if (log.getLastRow() === 0) {
+    log.appendRow(['time', 'tester_id', 'outcome', 'recipients', 'domains', 'attachments']);
+    log.setFrozenRows(1);
+  }
   return 'ok';
 }
 
@@ -188,14 +186,9 @@ function fail(status, error) {
   return { ok: false, status: status, error: error };
 }
 
-/** The recipients a request asks for, as given (validateMessage checks them). */
-function recipients(body) {
-  return (Array.isArray(body.to) ? body.to : [body.to])
-    .map(function (s) { return String(s || '').trim(); }).filter(String);
-}
-
 function validateMessage(body, tester) {
-  var to = recipients(body);
+  var to = (Array.isArray(body.to) ? body.to : [body.to])
+    .map(function (s) { return String(s || '').trim(); }).filter(String);
   if (!to.length) return fail(400, 'to is required');
   if (to.length > MAX_RECIPIENTS) return fail(400, 'At most ' + MAX_RECIPIENTS + ' recipients');
   var entries = allowedEntries().concat(tester.extra);
@@ -238,91 +231,58 @@ function validateMessage(body, tester) {
 }
 
 // ---------------------------------------------------------------------------
-// Log and sending
+// Daily counts per tester (Script Properties, UTC day). Gmail's own quota is the global cap.
 // ---------------------------------------------------------------------------
 
-/**
- * One Log row (LOG_HEADERS). `entry`: testerId, to (recipients asked for), attachments (count),
- * requestId, used (the tester's recipients so far this UTC day). Never throws: a Log that cannot be
- * written must not change the answer.
- */
-function logRow(outcome, entry) {
-  var to = entry.to || [];
-  // Only domains of well-formed addresses: anything else could be text (or a formula) the tester typed.
-  var domains = to.map(function (a) { var m = EMAIL_RE.exec(String(a)); return m ? m[1].toLowerCase() : ''; })
-    .filter(function (d, i, arr) { return d && arr.indexOf(d) === i; });
-  var row = [
-    new Date().toISOString(), entry.testerId || '', outcome, to.length, domains.join(' '),
-    entry.attachments || 0, entry.requestId || '', entry.used === undefined ? '' : entry.used,
-  ];
+// ponytail: one property per tester per day, never pruned; ~16k tester-days fit in Script Properties' 500 KB. Prune old keys if the pilot outgrows that.
+function usageKey(id) {
+  return 'usage:' + new Date().toISOString().slice(0, 10) + ':' + id;
+}
+
+/** Writes one Log row. Never throws; returns '' or the reason the row is missing. */
+function logRow(testerId, outcome, msg) {
   try {
     var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_LOG);
-    if (!sheet) throw new Error('no ' + SHEET_LOG + ' tab');
-    sheet.appendRow(row);
+    if (!sheet) return 'the relay Sheet has no Log tab';
+    var to = msg ? msg.to : [];
+    var domains = to.map(function (a) { return a.split('@')[1].toLowerCase(); })
+      .filter(function (d, i, arr) { return arr.indexOf(d) === i; });
+    sheet.appendRow([new Date().toISOString(), testerId, outcome, to.length, domains.join(' '), msg ? msg.blobs.length : 0]);
+    return '';
   } catch (e) {
-    // The row goes to Executions instead, so it can be copied into the Log by hand.
-    console.error('W4H relay: could not write the Log row ' + JSON.stringify(row) + ': ' + e);
+    return 'the relay could not write its Log row (' + e.message + ')';
   }
+}
+
+/** Logs the outcome, adds a Log problem to the answer's warning, returns the answer. */
+function done(answer, testerId, outcome, msg) {
+  var reason = logRow(testerId, outcome, msg);
+  if (reason) answer.warning = answer.warning ? answer.warning + '; ' + reason : reason;
+  return answer;
 }
 
 function json(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
 
-/**
- * Script Properties, two per tester (bounded, whatever the number of days):
- *   usage:<id> = "<UTC day>:<recipients sent that day>"   the daily limit
- *   sent:<id>  = the tester's last 20 request ids that were sent, newest first   duplicate check
- * Both change only after a send, in one write, under the script lock.
- */
 function handleSend(body) {
   var tester = authenticate(body && body.token);
-  if (!tester) {
-    logRow('unauthorized', {});
-    return fail(401, 'Invalid or revoked relay token');
-  }
-  var requestId = /^[A-Za-z0-9_-]{8,64}$/.test(String(body.request_id || '')) ? String(body.request_id) : '';
-  var entry = {
-    testerId: tester.id,
-    to: recipients(body),
-    attachments: Array.isArray(body.attachments) ? body.attachments.length : 0,
-    requestId: requestId,
-  };
-  // Wait at most 10 s, well under the API's 30 s timeout: a send that ends after the API gave up is
-  // reported as failed though it went out. tryLock (waitLock throws) so a busy relay answers 503.
+  if (!tester) return done(fail(401, 'Invalid or revoked relay token'), '', 'unauthorized', null);
+  var msg = validateMessage(body, tester);
+  if (!msg.ok) return done(msg, tester.id, 'rejected_' + msg.status, null);
+
+  // Wait at most 10 s, under the API's 30 s timeout. tryLock, because waitLock throws when busy.
   var lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) {
-    logRow('busy', entry);
-    return fail(503, 'The relay is busy; try again in a minute');
-  }
+  if (!lock.tryLock(10000)) return done(fail(503, 'The relay is busy; try again in a minute'), tester.id, 'busy', msg);
   try {
     var props = PropertiesService.getScriptProperties();
-    var usageKey = 'usage:' + tester.id;
-    var sentKey = 'sent:' + tester.id;
-    var day = new Date().toISOString().slice(0, 10);
-    var saved = String(props.getProperty(usageKey) || '').split(':');
-    entry.used = saved[0] === day ? Number(saved[1]) || 0 : 0;
-    var recent = String(props.getProperty(sentKey) || '').split(' ').filter(String);
-    // A retry of a request that was sent (its answer was lost): answer ok again, send and count nothing.
-    // Checked before the limits, so a retry of the day's last allowed message is not refused.
-    // Checked before validation too: a retry stays a duplicate even if the Allowed list or the tester's
-    // extras changed in between (a revoked token still gets 401).
-    if (requestId && recent.indexOf(requestId) !== -1) {
-      logRow('duplicate', entry);
-      return { ok: true, message_id: null, duplicate: true };
-    }
-    var msg = validateMessage(body, tester);
-    if (!msg.ok) {
-      logRow('rejected_' + msg.status, entry);
-      return msg;
-    }
-    if (entry.used + msg.to.length > tester.daily_limit) {
-      logRow('rate_limited', entry);
-      return fail(429, 'Daily email limit reached for this installation; try again tomorrow');
+    var key = usageKey(tester.id);
+    var used = Number(props.getProperty(key) || 0);
+    if (used + msg.to.length > tester.daily_limit) {
+      return done(fail(429, 'Daily email limit reached for this installation; try again tomorrow'), tester.id, 'rate_limited', msg);
     }
     if (MailApp.getRemainingDailyQuota() < msg.to.length) {
-      logRow('gmail_quota', entry);
-      return fail(429, 'The W4H relay has used up today\u2019s Gmail quota; try again tomorrow');
+      return done(fail(429, 'The W4H relay has used up today\u2019s Gmail quota; try again tomorrow'), tester.id, 'gmail_quota', msg);
     }
     var options = { name: SENDER_NAME };
     if (msg.html) options.htmlBody = msg.html;
@@ -331,26 +291,16 @@ function handleSend(body) {
     try {
       MailApp.sendEmail(msg.to.join(','), msg.subject, msg.text || ' ', options);
     } catch (e) {
-      console.error('W4H relay: send failed for ' + tester.id + ': ' + e);
-      logRow('send_error', entry);
-      return fail(502, 'The relay could not send the message');
+      return done(fail(502, 'The relay could not send the message: ' + e.message), tester.id, 'send_error', msg);
     }
-    // The message is sent: from here on nothing may turn the answer into an error, or the user
-    // would send it again.
-    entry.used += msg.to.length;
-    var update = {};
-    update[usageKey] = day + ':' + entry.used;
-    if (requestId) update[sentKey] = [requestId].concat(recent).slice(0, 20).join(' ');
-    var outcome = 'sent';
+    // The message is sent: from here on a problem is a warning, never an error, or the user would send it again.
+    var answer = { ok: true, message_id: null };
     try {
-      props.setProperties(update);
+      props.setProperty(key, String(used + msg.to.length));
     } catch (e) {
-      // ponytail: usage and this request id go unrecorded, so a retry of it would send again; rare (a Properties outage).
-      console.error('W4H relay: sent, but could not record usage for ' + tester.id + ': ' + e);
-      outcome = 'sent_unrecorded';
+      answer.warning = 'the relay could not add this message to the daily count (' + e.message + ')';
     }
-    logRow(outcome, entry);
-    return { ok: true, message_id: null };
+    return done(answer, tester.id, 'sent', msg);
   } finally {
     lock.releaseLock();
   }
@@ -361,15 +311,13 @@ function doPost(e) {
   try {
     body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
   } catch (err) {
-    return json(fail(400, 'Body must be JSON'));
+    return json(done(fail(400, 'Body must be JSON'), '', 'rejected_400', null));
   }
   try {
     return json(handleSend(body));
   } catch (err) {
-    // Not logged in the Sheet; Executions has the stack. Nothing was sent: every step after the send is
-    // guarded, except releaseLock (if it threw after a send, the retry is answered as a duplicate).
-    console.error('W4H relay: ' + (err && err.stack || err));
-    return json(fail(500, 'The relay hit an internal error; try again in a minute'));
+    console.error(err.stack);
+    return json(done(fail(500, 'The relay hit an internal error: ' + err.message), '', 'error', null));
   }
 }
 
