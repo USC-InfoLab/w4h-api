@@ -84,10 +84,9 @@ test('the health answer of GET /exec (what a POST turned into a GET reaches) is 
 
 /**
  * A local stand-in for script.google.com: POST …/exec runs doPost and answers 302 to an echo URL,
- * GET on the echo URL returns doPost's JSON, as Apps Script does. `dropAnswers` POSTs run doPost
- * and then cut the connection (the message went out, the answer was lost).
+ * GET on the echo URL returns doPost's JSON, as Apps Script does.
  */
-async function appsScriptServer(relay, { dropAnswers = 0 } = {}) {
+async function appsScriptServer(relay) {
   const http = await import('node:http');
   const outputs = new Map();
   const seen = [];
@@ -101,7 +100,6 @@ async function appsScriptServer(relay, { dropAnswers = 0 } = {}) {
     req.on('data', (c) => { data += c; });
     req.on('end', () => {
       const out = relay.ctx.doPost({ postData: { contents: data } }).t;
-      if (dropAnswers > 0) { dropAnswers--; req.socket.destroy(); return; }
       const key = `/echo?k=${outputs.size}`;
       outputs.set(key, out);
       res.writeHead(302, { location: key }).end();
@@ -124,43 +122,22 @@ test('through a real 302 like Apps Script: POST /exec, then GET of the echo URL,
   } finally { await srv.close(); }
 });
 
-test('answer lost after the send: the retry carries the same request_id and Code.gs does not send twice', async () => {
-  const relay = setup();
-  globalThis.fetch = realFetch;
-  const srv = await appsScriptServer(relay, { dropAnswers: 1 });
-  process.env.W4H_MAIL_RELAY_URL = srv.url;
-  try {
-    assert.equal((await sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' })).via, 'relay');
-    assert.deepEqual(srv.seen, ['POST', 'POST', 'GET']);
-    assert.equal(relay.sent.length, 1);
-    const log = relay.sheets.Log.rows.slice(1);
-    assert.deepEqual(log.map((r) => r[2]), ['sent', 'duplicate']);
-    assert.ok(log[0][6] && log[0][6] === log[1][6], 'both rows carry the same request_id');
-    assert.deepEqual(log.map((r) => r[7]), [1, 1], 'counted once');
-  } finally { await srv.close(); }
-});
-
-test('a busy relay (503) is retried once and the message is sent once', async () => {
+test('a busy relay is one request, rejects 503, and the Log reads busy', async () => {
   const relay = setup();
   relay.state.lockBusy = true;
-  const inner = globalThis.fetch;
-  let calls = 0;
-  globalThis.fetch = async (url, init) => {
-    calls++;
-    const res = await inner(url, init);
-    relay.state.lockBusy = false; // the other send finished
-    return res;
-  };
-  await sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' });
-  assert.equal(calls, 2);
-  assert.equal(relay.sent.length, 1);
-  assert.deepEqual(relay.sheets.Log.rows.slice(1).map((r) => r[2]), ['busy', 'sent']);
+  await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { code: 'W4H_RELAY', status: 503, message: /busy/ });
+  assert.equal(relay.urls.length, 1);
+  assert.equal(relay.sent.length, 0);
+  assert.deepEqual(relay.sheets.Log.rows.slice(1).map((r) => r[2]), ['busy']);
 });
 
-test('a refusal (4xx) is not retried', async () => {
-  const { urls } = setup();
-  await assert.rejects(sendMail({ to: 'x@gmail.com', subject: 's', text: 't' }), { status: 403 });
-  assert.equal(urls.length, 1);
+test('a relay Sheet without a Log tab still sends; the caller gets a warning', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const relay = setup();
+  delete relay.sheets.Log;
+  const res = await sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' });
+  assert.match(res.warning, /no Log tab/);
+  assert.equal(relay.sent.length, 1);
 });
 
 test('html, reply_to and a binary (gzip) attachment reach MailApp unchanged', async () => {
