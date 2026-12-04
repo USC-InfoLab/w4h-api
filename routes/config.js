@@ -759,7 +759,7 @@ async function postUsageExportSend(req, res) {
     if (expected != null && Number(expected) !== meta.row_count) {
       return res.status(409).json({ error: 'The usage data changed since the preview. Preview again before sending.' });
     }
-    const sent = await sendMail({
+    await sendMail({
       to,
       subject: `[W4H usage] ${meta.install_id.slice(0, 8)} ${meta.scope} all..${meta.window.to.slice(0, 16)}Z`,
       text: [
@@ -774,7 +774,7 @@ async function postUsageExportSend(req, res) {
       attachments: [attachment],
     });
     writeAuditLogSafe(req, { action: 'usage.sent', resourceType: 'usage_events', details: exportAuditDetails(file) });
-    res.json({ success: true, row_count: meta.row_count, format: file.format, ...(sent?.warning && { warning: sent.warning }) });
+    res.json({ success: true, row_count: meta.row_count, format: file.format });
   } catch (error) {
     if (error.status === 400) return res.status(400).json({ error: error.message });
     console.error('postUsageExportSend error:', error);
@@ -821,7 +821,7 @@ async function postReportIssue(req, res) {
       .filter((line) => line != null)
       .join('\n');
 
-    const sent = await sendMail({
+    await sendMail({
       to,
       subject: `[W4H feedback] ${subject}`,
       text,
@@ -834,11 +834,7 @@ async function postReportIssue(req, res) {
       metadata: { subject, page_url: pageUrl || null },
     });
 
-    res.json({
-      ok: true,
-      message: `Thanks — your report was sent to the platform administrators.${sent?.warning ? ` ${sent.warning}` : ''}`,
-      ...(sent?.warning && { warning: sent.warning })
-    });
+    res.json({ ok: true, message: 'Thanks — your report was sent to the platform administrators.' });
   } catch (error) {
     console.error('postReportIssue error:', error);
     res.status(500).json({ error: error.message || 'Failed to send report' });
@@ -1707,7 +1703,7 @@ async function postMailerTest(req, res) {
   ) || req.body?.secure !== undefined;
 
   try {
-    const sent = await sendMail({
+    await sendMail({
       to,
       subject: 'W4H SMTP Test',
       text: 'SMTP test email from W4H settings.',
@@ -1717,10 +1713,9 @@ async function postMailerTest(req, res) {
 
     return res.json({
       success: true,
-      message: (hasOverride
+      message: hasOverride
         ? `Test email sent to ${to} using the form values (not saved yet).`
-        : `Test email sent to ${to}`) + (sent?.warning ? ` ${sent.warning}` : ''),
-      ...(sent?.warning && { warning: sent.warning })
+        : `Test email sent to ${to}.`
     });
   } catch (error) {
     return res.status(500).json({

@@ -60,9 +60,13 @@ test('an attachment from the API arrives in Code.gs with its name, type and byte
 
 test("a refusal from Code.gs (revoked token, recipient not allowed) rejects with code W4H_RELAY and the relay's status", async () => {
   const { ctx, sent, token } = setup();
-  await assert.rejects(sendMail({ to: 'someone@gmail.com', subject: 's', text: 't' }), { code: 'W4H_RELAY', status: 403 });
+  await assert.rejects(sendMail({ to: 'someone@gmail.com', subject: 's', text: 't' }), {
+    code: 'W4H_RELAY', status: 403, message: /^W4H mail relay: Recipient gmail\.com is not on the W4H relay.s allowed list$/,
+  });
   ctx.revokeToken(token.split('_')[1]);
-  await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { code: 'W4H_RELAY', status: 401 });
+  await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), {
+    code: 'W4H_RELAY', status: 401, message: /W4H mail relay: Invalid or revoked relay token/,
+  });
   assert.equal(sent.length, 0);
 });
 
@@ -131,12 +135,11 @@ test('a busy relay is one request, rejects 503, and the Log reads busy', async (
   assert.deepEqual(relay.sheets.Log.rows.slice(1).map((r) => r[2]), ['busy']);
 });
 
-test('a relay Sheet without a Log tab still sends; the caller gets a warning', async (t) => {
+test('a relay Sheet without a Log tab still sends, and the caller just gets sent', async (t) => {
   t.mock.method(console, 'warn', () => {});
   const relay = setup();
   delete relay.sheets.Log;
-  const res = await sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' });
-  assert.match(res.warning, /no Log tab/);
+  assert.deepEqual(await sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { messageId: null, via: 'relay' });
   assert.equal(relay.sent.length, 1);
 });
 

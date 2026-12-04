@@ -12,18 +12,19 @@ class Sheet { constructor() { this.rows = []; this.failWrites = false; } getLast
   getRange(r, c, nr = 1, nc = 1) { return new Range(this, r, c, nr, nc); } setFrozenRows() {} }
 
 /**
- * A fresh relay: `ctx` holds Code.gs's globals, `sent` every MailApp.sendEmail call, and
- * `state` steers the services: `quota` and `sendThrows` (MailApp), `propsThrow` (setProperty), `propsReadThrow` (getProperty),
- * `lockBusy` (LockService), `uuids` (what getUuid returns first). A sheet's `failWrites` makes its appendRow throw. `errors` collects
- * console.error lines (Executions in Apps Script). `post(body)` calls doPost the way the web app
- * receives a JSON POST and returns the parsed answer.
+ * A fresh relay: `ctx` holds Code.gs's globals, `sheets` the tabs by name (a sheet's `failWrites` makes its
+ * appendRow throw), `sent` each message MailApp accepted as { to, s, b, o } (recipients, subject, body, options),
+ * `props` the Script Properties, `errors` the console.error lines (Executions in Apps Script), and `state` steers
+ * the services: `quota` and `sendThrows` (MailApp), `propsThrow` (setProperty), `propsReadThrow` (getProperty),
+ * `lockBusy` and `releaseThrows` (LockService), `uuids` (what getUuid returns first). `post(body)` calls doPost
+ * the way the web app receives a JSON POST and returns the parsed answer.
  */
 export function loadRelay() {
   const sheets = {};
   const ss = { getSheetByName: (n) => sheets[n] || null, insertSheet: (n) => (sheets[n] = new Sheet()) };
   const sent = [];
   const errors = [];
-  const state = { quota: 100, sendThrows: false, propsThrow: false, propsReadThrow: false, lockBusy: false, uuids: [] };
+  const state = { quota: 100, sendThrows: false, propsThrow: false, propsReadThrow: false, lockBusy: false, releaseThrows: false, uuids: [] };
   const props = new Map();
   const ctx = {
     SpreadsheetApp: { getActiveSpreadsheet: () => ss },
@@ -43,7 +44,7 @@ export function loadRelay() {
       getProperty: (k) => { if (state.propsReadThrow) throw new Error('Properties read failed'); return props.get(k) ?? null; },
       setProperty: (k, v) => { if (state.propsThrow) throw new Error('Properties write failed'); props.set(k, v); },
     }) },
-    LockService: { getScriptLock: () => ({ tryLock: () => !state.lockBusy, releaseLock() {} }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => !state.lockBusy, releaseLock() { if (state.releaseThrows) throw new Error('Lock release failed'); } }) },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (t) => ({ t, setMimeType() { return this; } }) },
     console: { ...console, error: (...a) => errors.push(a.map(String).join(' ')) },
   };

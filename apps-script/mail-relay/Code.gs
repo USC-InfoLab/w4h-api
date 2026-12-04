@@ -6,7 +6,7 @@
  * W4H team manages lives in the Sheet:
  *   Testers  — one row per pilot install: id, name, token hash, daily limit, active, extra allowed
  *   Allowed  — recipient domains (usc.edu) or single addresses allowed for every install
- *   Log      — one row per attempt: time, tester id, outcome, recipient count, recipient domains,
+ *   Log      — one row per request: time, tester id, outcome, recipient count, recipient domains,
  *              attachment count. Never subjects, bodies or addresses.
  * Menu "W4H relay" issues and revokes tokens. Edits to the Sheet apply to the next email.
  *
@@ -15,6 +15,7 @@
  * Answer (always HTTP 200 from Apps Script): { ok: true, message_id: null } or { ok: false, status, error }.
  * The API counts a send only when `message_id` is present, so keep the key. Either answer may carry
  * `warning`: a problem after the send or the refusal (the daily count or the Log row could not be written).
+ * The warning is logged (Executions here, the API's log there), never shown to the tester.
  * GET answers { ok: true, service, version }.
  */
 
@@ -106,7 +107,8 @@ function randomHex(n) {
 
 function testerRows() {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TESTERS);
-  if (!sheet || sheet.getLastRow() < 2) return [];
+  if (!sheet) throw new Error('the relay Sheet has no Testers tab');
+  if (sheet.getLastRow() < 2) return [];
   var values = sheet.getRange(2, 1, sheet.getLastRow() - 1, TESTER_HEADERS.length).getValues();
   return values.map(function (v, i) {
     return {
@@ -126,7 +128,8 @@ function issueToken(name) {
   var existing = testerRows().map(function (t) { return t.id; });
   var id;
   // Sheets stores an id that reads as a number as a number, and for some (01234567, 12345e67)
-  // String() no longer gives the id back, so that token would never match: every id gets one of a-d or f.
+  // String() no longer gives the id back, so that token would never match: every id contains at least
+  // one of a-d or f (an id of digits and e alone can read as a number).
   do { id = randomHex(8); } while (existing.indexOf(id) !== -1 || !/[a-df]/.test(id));
   var secret = randomHex(48);
   SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TESTERS).appendRow([
@@ -161,7 +164,8 @@ var NO_CRLF = /^[^\r\n]*$/;
 
 function allowedEntries() {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_ALLOWED);
-  if (!sheet || sheet.getLastRow() < 2) return [];
+  if (!sheet) throw new Error('the relay Sheet has no Allowed tab');
+  if (sheet.getLastRow() < 2) return [];
   return sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues()
     .map(function (v) { return normalizeEntry(v[0]); })
     .filter(String);
@@ -254,10 +258,11 @@ function logRow(testerId, outcome, msg) {
   }
 }
 
-/** Logs the outcome, adds a Log problem to the answer's warning, returns the answer. */
+/** Logs the outcome, adds a Log problem to the answer's warning, writes any warning to Executions, returns the answer. */
 function done(answer, testerId, outcome, msg) {
   var reason = logRow(testerId, outcome, msg);
   if (reason) answer.warning = answer.warning ? answer.warning + '; ' + reason : reason;
+  if (answer.warning) console.error('W4H relay: ' + answer.warning);
   return answer;
 }
 
@@ -302,7 +307,11 @@ function handleSend(body) {
     }
     return done(answer, tester.id, 'sent', msg);
   } finally {
-    lock.releaseLock();
+    try {
+      lock.releaseLock();
+    } catch (e) {
+      // Apps Script frees the lock when the run ends; a throw here must not turn a sent message into an error.
+    }
   }
 }
 

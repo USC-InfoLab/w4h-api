@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { loadRelay } from './gas-mock.mjs';
 
-const { ctx, sheets, sent, props, state, post } = loadRelay();
+const { ctx, sheets, sent, props, state, errors, post } = loadRelay();
 
 let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
 ctx.setupSheets();
@@ -61,6 +61,9 @@ r = post({ ...base, token: tokA, to: 'x@ucla.edu' }); ok(r.status === 403 && /Lo
 sheets.Log.failWrites = false;
 const tab = sheets.Log; delete sheets.Log; r = post({ ...base, token: tokA }); sheets.Log = tab;
 ok(r.ok && r.warning === 'the relay Sheet has no Log tab', 'no Log tab: sent + warning');
+ok(errors.some((l) => /the relay Sheet has no Log tab/.test(l)), 'the warning is written to Executions');
+state.releaseThrows = true; r = post({ ...base, token: tokA }); state.releaseThrows = false;
+ok(r.ok === true && logged() === 'sent', 'a lock release that throws after a send still answers sent');
 // quotas, send error, internal error, bad JSON
 state.quota = 0; r = post({ ...base, token: tokA }); state.quota = 50;
 ok(r.status === 429 && /Gmail quota/.test(r.error) && logged() === 'gmail_quota', 'gmail_quota');
@@ -68,6 +71,10 @@ state.sendThrows = true; r = post({ ...base, token: tokA }); state.sendThrows = 
 ok(r.status === 502 && /Gmail refused: test/.test(r.error) && logged() === 'send_error', 'send_error names Gmail reason');
 const n0 = sent.length; state.propsReadThrow = true; r = post({ ...base, token: tokA }); state.propsReadThrow = false;
 ok(r.status === 500 && /internal error: Properties read failed/.test(r.error) && logged() === 'error' && sent.length === n0, '500 carries message, Log row error, nothing sent');
+for (const name of ['Testers', 'Allowed']) {
+  const n1 = sent.length; const t = sheets[name]; delete sheets[name]; r = post({ ...base, token: tokA }); sheets[name] = t;
+  ok(r.status === 500 && r.error === `The relay hit an internal error: the relay Sheet has no ${name} tab` && logged() === 'error' && sent.length === n1, `no ${name} tab: 500 naming it, error row, nothing sent`);
+}
 ok(post('{nope').status === 400 && logged() === 'rejected_400', 'bad JSON leaves a row');
 ok(post({ ...base, token: tokA, attachments: [{ filename: 'a.csv', content_base64: 'not base64!' }] }).status === 400, 'bad base64: 400');
 ok(post({ ...base, token: tokA, attachments: Array.from({ length: 6 }, (_, i) => ({ filename: `f${i}.txt`, content_base64: '' })) }).status === 400, '6 attachments: 400');

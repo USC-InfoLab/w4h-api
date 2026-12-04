@@ -1,6 +1,6 @@
 # W4H mail relay (Google Apps Script)
 
-The free relay that pilot installs send mail through (ADR-031 §7). It runs as a web app bound to a Google Sheet in the W4H Gmail account. The Sheet holds the testers, the allowed recipients and the log. Day-to-day operation (issuing and revoking tokens, the Sheet tabs, quotas, reading the Log) and building a **new** relay from scratch: `w4h-docs/dev/pilot-mail-relay-runbook.md`. This page is for the **existing** live relay: it binds clasp to it and ships changes to it. There is one relay Sheet and one deployment. Changes are tested with `npm test`, and may be tried on a throwaway Sheet first (*Try a change on a scratch Sheet*), never on a copy of the relay Sheet, which would carry the testers' live tokens.
+The free relay that pilot installs send mail through (ADR-031 §7). It runs as a web app bound to a Google Sheet in the W4H Gmail account. The Sheet holds the testers, the allowed recipients and the log. Day-to-day operation (issuing and revoking tokens, the Sheet tabs, quotas, reading the Log) and building a **new** relay from scratch: `w4h-docs/dev/pilot-mail-relay-runbook.md`. This page is for the **existing** live relay: it binds clasp to it and ships changes to it. There is one relay Sheet and one deployment. Changes are tested with `npm test`, and may be tried on a throwaway Sheet first (*Try a change on a scratch Sheet*), never on a copy of the relay Sheet, which would accept the testers' live tokens.
 
 The code lives here, next to the API's relay client (`lib/mailer.js`), so one `npm test` covers both sides of the contract:
 
@@ -11,14 +11,14 @@ The code lives here, next to the API's relay client (`lib/mailer.js`), so one `n
 | `contract.test.mjs` | `lib/mailer.js` posting to Code.gs through a fetch stub, and through a local HTTP server that answers like Apps Script (302, then GET): URL, token, attachments, html and reply_to, refusals, a busy relay, a missing Log tab, and answers that are not a sent message |
 | `gas-mock.mjs` | The mocks both tests use |
 
-The container relay in `w4h-docker/mail-relay/` has the same answer contract, except that it keeps the first 5 attachments instead of refusing more.
+The container relay in `w4h-docker/mail-relay/` takes the same request and answers `{ok:true, message_id}` on success. It answers with real HTTP statuses and `{error}`, sends no `warning`, logs to stdout instead of a Sheet, and keeps the first 5 attachments instead of refusing more.
 
 ## How a message travels
 
-1. The API (`lib/mailer.js`) posts JSON once to the kit's `W4H_MAIL_RELAY_URL` (the `/exec` address) with the tester's token. It sends no request id and never tries again. Google answers 302; `fetch` follows it with a GET and reads the answer. After 30 s the user gets a 504 ("the message may still arrive"); no connection gives a 502.
-2. `Code.gs` checks the token against **Testers** (401 `unauthorized`), then the recipients and the message (400, 403 or 413; more than 5 attachments or bad base64 is a 400), takes the script lock for 10 s at most (503 `busy`), and checks the tester's `daily_limit` (429 `rate_limited`) and Gmail's quota (429 `gmail_quota`). It sends as the W4H account (502 `send_error`, with Gmail's reason), adds the recipients to the daily count (Script Property `usage:<yyyy-mm-dd>:<tester id>`, UTC day), then adds one **Log** row.
-3. The Log has 6 columns: `time`, `tester_id`, `outcome`, `recipients`, `domains`, `attachments`. Never subjects, bodies or addresses. Outcomes: `sent`, `unauthorized`, `rejected_400`, `rejected_403`, `rejected_413`, `busy`, `rate_limited`, `gmail_quota`, `send_error`, `error`. Bad JSON leaves a `rejected_400` row. An internal error answers 500 with its message and leaves an `error` row; its stack is in **Executions**.
-4. The answer is `{ok:true, message_id:null[, warning]}` or `{ok:false, status, error[, warning]}`. If the Log row or the daily count cannot be written after a send, the mail still went out and the answer carries `warning`. The API passes it on, and the tester sees "Sent, but … Please tell the W4H team." A missing Log tab gives the warning `the relay Sheet has no Log tab`.
+1. The API (`lib/mailer.js`) posts JSON once to the kit's `W4H_MAIL_RELAY_URL` (the `/exec` address) with the tester's token and never tries again. Google answers 302; `fetch` follows it with a GET and reads the answer. Without an answer: after 30 s the error says the message may still arrive (504); a connection that breaks after connecting says the same (502), because the script may already have sent; no connection at all says the relay could not be reached (502). The route's own HTTP status is 502 for the sign-in code and 500 for the others.
+2. `Code.gs` checks the token against **Testers** (401 `unauthorized`), then the recipients and the message (400, 403 or 413; more than 5 attachments or bad base64 is a 400), waits up to 10 s for the script lock (503 `busy`), and checks the tester's `daily_limit` (429 `rate_limited`) and Gmail's quota (429 `gmail_quota`). It sends as the W4H account (502 `send_error`, with Gmail's reason), adds the recipients to the daily count (Script Property `usage:<yyyy-mm-dd>:<tester id>`, UTC day), then adds one **Log** row.
+3. The Log has 6 columns: `time`, `tester_id`, `outcome`, `recipients`, `domains`, `attachments`. Never subjects, bodies or addresses. Outcomes: `sent`, `unauthorized`, `rejected_400`, `rejected_403`, `rejected_413`, `busy`, `rate_limited`, `gmail_quota`, `send_error`, `error`. Bad JSON leaves a `rejected_400` row. An internal error answers 500 with its message and leaves an `error` row; its stack is in **Executions**. A missing **Testers** or **Allowed** tab is one: `The relay hit an internal error: the relay Sheet has no Testers tab`.
+4. The answer is `{ok:true, message_id:null[, warning]}` or `{ok:false, status, error[, warning]}`. If the Log row or the daily count cannot be written after a send, the mail went out and the tester sees it as sent. The relay writes the problem to **Executions** (`W4H relay: …`) and puts it in its answer's `warning`, which the API writes to its log. A missing Log tab gives the warning `the relay Sheet has no Log tab`.
 
 ## The relay address must never change
 
@@ -63,7 +63,7 @@ This binds clasp to the relay that already exists. To build a new relay from scr
 
 Only from a merged commit, so the deployment names the code that is live. Run every command from `apps-script/mail-relay` (`cd apps-script/mail-relay`), with `OWNER` and `K_ID` set as in *Connect clasp* (set them again in a new terminal). `.clasp.json` is git-ignored, so it exists in one checkout only: if you check out the merged commit in a fresh clone or worktree, copy `.clasp.json` into its `apps-script/mail-relay` first.
 
-There is no ship order: the old live relay (w4h-docker `2ac192c`) works with the new API, and the new relay with the old API, because both sides use `{ok:true, message_id}`. Nothing in the Sheet needs changing on ship (the Log header is written only when the Log is empty), and no Script Property needs cleaning up.
+The 2026-12-03.1 ship has no ship order: the old live relay (w4h-docker `2ac192c`) works with the new API, and the new relay with the old API, because both sides use `{ok:true, message_id}`. Nothing in the Sheet needs changing on ship (the Log header is written only when the Log is empty), and no Script Property needs cleaning up.
 
 1. Bump `RELAY_VERSION` in `Code.gs` (`yyyy-mm-dd.n`) and run `npm test` from the repo root. After the PR is merged, check out the merged commit. `git status --porcelain` must print nothing: `push` sends the files on disk, while the deployment's description names `HEAD`.
 2. Find the commit that is live now:
@@ -84,7 +84,7 @@ There is no ship order: the old live relay (w4h-docker `2ac192c`) works with the
      && diff -r -x .clasp.json "$BASE" "$PULLED" && echo NO-DRIFT
    ```
 
-   For the first clasp ship no `w4h-api` commit holds the live code. It is the code the pilot started with, in w4h-docker commit `2ac192c`. Replace the first two lines with `SRC() { git -C <your w4h-docker clone> show "2ac192c:mail-relay/apps-script/$1"; }`. That code was pasted in the web editor, so a difference in whitespace only (`diff -rwB` prints nothing) is not an edit.
+   For the first clasp ship no `w4h-api` commit holds the live code. It is the code the pilot started with, in w4h-docker commit `2ac192c`. Replace the first two lines with `SRC() { git -C <your w4h-docker clone> show "2ac192c:mail-relay/apps-script/$1"; }`. That code was pasted in the web editor, so a difference in whitespace only (`diff -rwB -x .clasp.json "$BASE" "$PULLED"` prints nothing) is not an edit.
 
    Anything but `NO-DRIFT` stops the push. A changed line is a web-editor edit; so is a changed `appsscript.json`, which can add a permission that every install would wait on. `Only in <PULLED folder>` is a file that exists only in the live script, and the push would delete it. Bring the edit into `Code.gs` through a PR, or agree to drop it, then start again. If the pull itself failed (not signed in, Apps Script API off), `NO-DRIFT` is not printed either.
 4. Push and update the live deployment, every step chained: any failure stops the rest, and `SHIPPED` is not printed.
@@ -104,7 +104,7 @@ There is no ship order: the old live relay (w4h-docker `2ac192c`) works with the
 
 `npx @google/clasp@3.4.1 status` lists what a push sends: only `Code.gs` and `appsscript.json`.
 
-Tester ids issued by the old relay could be stored as numbers (right-aligned in **Testers** column A, or missing a leading zero). Those tokens always answer 401: reissue them. The new relay always puts a letter in an id.
+Tester ids issued by the old relay could be stored as numbers (right-aligned in **Testers** column A). Tokens whose id Sheets turned into a different number answer 401: reissue them. The new relay always puts a letter in an id.
 
 ## Try a change on a scratch Sheet (optional)
 
@@ -117,7 +117,7 @@ npx @google/clasp@3.4.1 create-script --type sheets --title "W4H relay scratch -
 ID=$(jq -r .scriptId .clasp.json)
 cp "$API"/{Code.gs,appsscript.json,.claspignore} push/ && jq --arg id "$ID" '.scriptId=$id' "$API/.clasp.json.example" > push/.clasp.json
 cd push && npx @google/clasp@3.4.1 push -f                         # replaces the new script's default file
-npx @google/clasp@3.4.1 create-deployment --description scratch   # scratch only
+cd "$T/push" && npx @google/clasp@3.4.1 create-deployment --description scratch   # scratch only
 npx @google/clasp@3.4.1 list-deployments                           # the @1 line's ID gives https://script.google.com/macros/s/<ID>/exec
 ```
 
