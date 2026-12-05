@@ -324,6 +324,7 @@ function handleSend(body) {
       lock.releaseLock();
     } catch (e) {
       // Apps Script frees the lock when the run ends; a throw here must not turn a sent message into an error.
+      console.error('W4H relay: could not release the script lock (' + e.message + ')');
     }
   }
 }
