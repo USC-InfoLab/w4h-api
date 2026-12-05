@@ -17,8 +17,9 @@
  * `warning`: after a send, the daily count or the Log row could not be written; after a refusal, the Log row.
  * The warning is logged (Executions here, the API's log there), never shown to the tester.
  * Every request also writes one line to Executions, `W4H relay: {...}`: the Log row's fields plus the answer's
- * status, error and warning (error level unless it was a clean send), so whose request failed and why is there
- * even when the Log tab is not.
+ * status, error and warning (INFO for a clean send, ERROR otherwise), so whose request failed and why is there
+ * even when the Log tab is not. Executions shows that text only for runs it has logs for: with the default Cloud
+ * project, not for the testers' anonymous web app calls (the Log tab is what the team can always read).
  * GET answers { ok: true, service, version }.
  */
 
@@ -274,7 +275,7 @@ function done(answer, testerId, outcome, msg) {
   if (reason) answer.warning = answer.warning ? answer.warning + '; ' + reason : reason;
   var line = 'W4H relay: ' + JSON.stringify({ tester_id: testerId, outcome: outcome, recipients: to.length, domains: domains,
     attachments: attachments, status: answer.status, error: answer.error, warning: answer.warning });
-  if (answer.ok && !answer.warning) console.log(line); else console.error(line);
+  if (answer.ok && !answer.warning) console.info(line); else console.error(line); // console.log would be DEBUG
   return answer;
 }
 

@@ -14,7 +14,7 @@ class Sheet { constructor() { this.rows = []; this.failWrites = false; } getLast
 /**
  * A fresh relay: `ctx` holds Code.gs's globals, `sheets` the tabs by name (a sheet's `failWrites` makes its
  * appendRow throw), `sent` each message MailApp accepted as { to, s, b, o } (recipients, subject, body, options),
- * `props` the Script Properties, `logs` and `errors` the console.log and console.error lines (Executions in Apps
+ * `props` the Script Properties, `logs` and `errors` the console.info and console.error lines (Executions in Apps
  * Script), and `state` steers
  * the services: `quota` and `sendThrows` (MailApp), `propsThrow` (setProperty), `propsReadThrow` (getProperty),
  * `lockBusy` and `releaseThrows` (LockService), `uuids` (what getUuid returns first). `post(body)` calls doPost
@@ -48,7 +48,7 @@ export function loadRelay() {
     }) },
     LockService: { getScriptLock: () => ({ tryLock: () => !state.lockBusy, releaseLock() { if (state.releaseThrows) throw new Error('Lock release failed'); } }) },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (t) => ({ t, setMimeType() { return this; } }) },
-    console: { ...console, log: (...a) => logs.push(a.map(String).join(' ')), error: (...a) => errors.push(a.map(String).join(' ')) },
+    console: { ...console, info: (...a) => logs.push(a.map(String).join(' ')), error: (...a) => errors.push(a.map(String).join(' ')) },
   };
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(new URL('./Code.gs', import.meta.url), 'utf8'), ctx);
