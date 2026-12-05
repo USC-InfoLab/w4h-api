@@ -9,6 +9,17 @@ import {
   normalizeTeamMemberRole,
   TEAM_MEMBER_ROLES,
 } from '../lib/utils/user.js';
+import {
+  insertLab,
+  syncLabAdmins,
+  labIdForTeam,
+  adminLabIdsForUser,
+  isLabAdmin,
+  addLabAdmin,
+  removeLabAdmin,
+  moveTeamToLab,
+} from '../lib/labs.js';
+import { writeAuditLogSafe } from '../lib/utils/audit.js';
 
 const router = express.Router();
 const SCHEMA = 'w4h';
@@ -17,6 +28,7 @@ router.get('/', authenticate, requireTeamAdmin, listTeams);
 router.post('/', authenticate, createTeam);
 router.get('/:id', authenticate, getTeam);
 router.patch('/:id', authenticate, requireTeamAdmin, updateTeam);
+router.post('/:id/move', authenticate, requireTeamAdmin, moveTeam);
 router.post('/:id/members', authenticate, requireTeamAdmin, addTeamMember);
 router.patch('/:id/members/:userId', authenticate, requireTeamAdmin, updateTeamMember);
 router.delete('/:id/members/:userId', authenticate, requireTeamAdmin, removeTeamMember);
@@ -72,28 +84,24 @@ async function ensureUniqueSlug(base) {
 }
 
 /**
- * Create a team and make `userId` its Admin (`team_admin`). `run` is `query` or a
- * transaction client's bound `query` (used by built-in bootstrap, ADR-031 §4).
+ * Create a team in `labId`; with no `labId`, first create a lab (named `labName`, else the team's
+ * name) with `userId` as its Admin (ADR-036). The lab's Admins become the team's Admins.
+ * `run` is `query` or a transaction client's bound `query` (built-in bootstrap, ADR-031 §4).
  */
-export async function insertTeamWithAdmin(run, { name, slug, userId }) {
+export async function insertTeamWithAdmin(run, { name, slug, userId, labId = null, labName = null }) {
+  let lab = labId;
+  if (!lab) {
+    lab = (await insertLab(run, { name: labName || name, userId })).id;
+  }
   const uniqueSlug = await ensureUniqueSlug(slug || name);
   const result = await run(
-    `INSERT INTO ${SCHEMA}.teams (slug, name)
-     VALUES ($1, $2)
-     RETURNING id, slug, name, status, created_at, updated_at`,
-    [uniqueSlug, name]
+    `INSERT INTO ${SCHEMA}.teams (slug, name, lab_id)
+     VALUES ($1, $2, $3::uuid)
+     RETURNING id, slug, name, status, lab_id, created_at, updated_at`,
+    [uniqueSlug, name, lab]
   );
   const team = result.rows[0];
-
-  // The creator owns the new team.
-  if (userId != null) {
-    await run(
-      `INSERT INTO ${SCHEMA}.team_members (team_id, user_id, role)
-       VALUES ($1::uuid, $2, $3)
-       ON CONFLICT (team_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
-      [team.id, userId, TEAM_MEMBER_ROLES.TEAM_ADMIN]
-    );
-  }
+  await syncLabAdmins(run, lab);
   return team;
 }
 
@@ -110,10 +118,13 @@ async function listTeams(req, res) {
         t.status,
         t.created_at,
         t.updated_at,
+        t.lab_id,
+        l.name AS lab_name,
         COUNT(DISTINCT tm.user_id)::int AS member_count,
         (SELECT COUNT(*)::int FROM ${SCHEMA}.projects p
           WHERE p.team_id = t.id AND p.status = 'active') AS project_count
       FROM ${SCHEMA}.teams t
+      LEFT JOIN ${SCHEMA}.labs l ON l.id = t.lab_id
       LEFT JOIN ${SCHEMA}.team_members tm ON tm.team_id = t.id
     `;
     const params = [];
@@ -127,8 +138,8 @@ async function listTeams(req, res) {
     }
 
     sql += `
-      GROUP BY t.id
-      ORDER BY t.name ASC
+      GROUP BY t.id, l.name
+      ORDER BY l.name ASC NULLS LAST, t.name ASC
     `;
 
     const result = await query(sql, params);
@@ -155,11 +166,33 @@ async function createTeam(req, res) {
     if (!name) {
       return res.status(400).json({ error: 'name is required' });
     }
+    // A new team goes in a lab the caller runs (ADR-036). With none yet (first sign-in), the
+    // lab is created with it; with several, the caller says which.
+    const myLabs = await adminLabIdsForUser(req.user.id);
+    let labId = req.body?.lab_id ? String(req.body.lab_id) : null;
+    if (labId && !myLabs.includes(labId)) {
+      return res.status(403).json({ error: 'You are not an Admin of that lab' });
+    }
+    if (!labId && myLabs.length === 1) labId = myLabs[0];
+    if (!labId && myLabs.length > 1) {
+      return res.status(400).json({ error: 'lab_id is required: you run more than one lab' });
+    }
+    const labName = String(req.body?.lab_name || '').trim() || null;
     const team = await insertTeamWithAdmin(query, {
       name,
       slug: req.body?.slug,
       userId: req.user?.id,
+      labId,
+      labName,
     });
+    if (!labId) {
+      await writeAuditLogSafe(req, {
+        action: 'lab.create',
+        resourceType: 'lab',
+        resourceId: team.lab_id,
+        details: { name: labName || name, first_team_id: team.id },
+      });
+    }
 
     res.status(201).json(team);
   } catch (error) {
@@ -191,8 +224,9 @@ async function getTeam(req, res) {
     }
 
     const team = await query(
-      `SELECT id, slug, name, status, created_at, updated_at
-       FROM ${SCHEMA}.teams WHERE id = $1::uuid`,
+      `SELECT t.id, t.slug, t.name, t.status, t.lab_id, l.name AS lab_name, t.created_at, t.updated_at
+       FROM ${SCHEMA}.teams t LEFT JOIN ${SCHEMA}.labs l ON l.id = t.lab_id
+       WHERE t.id = $1::uuid`,
       [teamId]
     );
     if (!team.rowCount) {
@@ -287,11 +321,19 @@ async function addTeamMember(req, res) {
        VALUES ($1::uuid, $2, $3)
        ON CONFLICT (team_id, user_id) DO NOTHING
        RETURNING team_id, user_id, role`,
-      [teamId, target.id, teamRole]
+      [teamId, target.id, TEAM_MEMBER_ROLES.MEMBER]
     );
 
     if (!inserted.rowCount) {
       return res.status(409).json({ error: 'User is already a member of this team' });
+    }
+    // Admin is a lab role (ADR-036): Admin here means Admin of every team in the lab.
+    if (teamRole === TEAM_MEMBER_ROLES.TEAM_ADMIN) {
+      const labId = await labIdForTeam(teamId);
+      await addLabAdmin(query, labId, target.id);
+      await writeAuditLogSafe(req, {
+        action: 'lab.admin.add', resourceType: 'lab', resourceId: labId, details: { user_id: target.id },
+      });
     }
 
     const members = await listTeamMembers(teamId);
@@ -326,15 +368,30 @@ async function updateTeamMember(req, res) {
       return res.status(400).json({ error: 'role is required' });
     }
 
-    const result = await query(
-      `UPDATE ${SCHEMA}.team_members
-       SET role = $3
-       WHERE team_id = $1::uuid AND user_id = $2
-       RETURNING user_id, role`,
-      [teamId, userId, teamRole]
+    const on = await query(
+      `SELECT 1 FROM ${SCHEMA}.team_members WHERE team_id = $1::uuid AND user_id = $2`,
+      [teamId, userId]
     );
-    if (!result.rowCount) {
+    if (!on.rowCount) {
       return res.status(404).json({ error: 'Member not found on this team' });
+    }
+    // Admin is a lab role (ADR-036): promoting or demoting here applies to the whole lab.
+    const labId = await labIdForTeam(teamId);
+    if (teamRole === TEAM_MEMBER_ROLES.TEAM_ADMIN) {
+      await addLabAdmin(query, labId, userId);
+      await writeAuditLogSafe(req, {
+        action: 'lab.admin.add', resourceType: 'lab', resourceId: labId, details: { user_id: userId },
+      });
+    } else {
+      try {
+        if (await removeLabAdmin(query, labId, userId)) {
+          await writeAuditLogSafe(req, {
+            action: 'lab.admin.remove', resourceType: 'lab', resourceId: labId, details: { user_id: userId },
+          });
+        }
+      } catch (e) {
+        return res.status(e.status || 500).json({ error: e.message });
+      }
     }
 
     const members = await listTeamMembers(teamId);
@@ -377,6 +434,11 @@ async function removeTeamMember(req, res) {
         error: 'A user must belong to at least one team. Add them to another team first, or discontinue the account.',
       });
     }
+    if (await isLabAdmin({ id: userId, role: null }, await labIdForTeam(teamId))) {
+      return res.status(400).json({
+        error: 'They are an Admin of this lab, so they are on every team in it. Remove them as Admin in Lab settings first.',
+      });
+    }
     if (current.rows[0].role === TEAM_MEMBER_ROLES.TEAM_ADMIN && current.rows[0].admin_count <= 1) {
       return res.status(400).json({ error: 'A team must keep at least one Admin. Make someone else an Admin first.' });
     }
@@ -404,6 +466,39 @@ async function removeTeamMember(req, res) {
     res.json({ success: true, message: 'Member removed', members });
   } catch (error) {
     console.error('removeTeamMember:', error);
+    res.status(500).json({ error: error.message });
+  }
+}
+
+/** POST /teams/:id/move { lab_id } — Admin of both labs; datasets, projects and people move with it. */
+async function moveTeam(req, res) {
+  try {
+    const teamId = req.params.id;
+    const toLabId = String(req.body?.lab_id || '');
+    if (!toLabId) return res.status(400).json({ error: 'lab_id is required' });
+    const fromLabId = await labIdForTeam(teamId);
+    if (!fromLabId) return res.status(404).json({ error: 'Team not found' });
+    if (fromLabId === toLabId) return res.status(400).json({ error: 'The team is already in that lab' });
+    if (!(await isLabAdmin(req.user, fromLabId)) || !(await isLabAdmin(req.user, toLabId))) {
+      return res.status(403).json({ error: 'You must be an Admin of both labs to move a team' });
+    }
+    const left = await query(
+      `SELECT COUNT(*)::int AS n FROM ${SCHEMA}.teams WHERE lab_id = $1::uuid`,
+      [fromLabId]
+    );
+    if ((left.rows[0]?.n || 0) <= 1) {
+      return res.status(400).json({ error: 'This is the last team in its lab. A lab keeps at least one team.' });
+    }
+    await moveTeamToLab(query, teamId, toLabId);
+    await writeAuditLogSafe(req, {
+      action: 'team.move_lab',
+      resourceType: 'team',
+      resourceId: teamId,
+      details: { from_lab_id: fromLabId, to_lab_id: toLabId },
+    });
+    res.json({ success: true, team_id: teamId, lab_id: toLabId });
+  } catch (error) {
+    console.error('moveTeam:', error);
     res.status(500).json({ error: error.message });
   }
 }

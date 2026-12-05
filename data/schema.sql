@@ -354,8 +354,8 @@ VALUES
   (
     'w4h-fitbit-csv-file-importer',
     'usc-infolab',
-    'Fitbit CSV file importer',
-    'Import user-supplied Fitbit CSV files. Notebook has a file chooser; in-app Run currently loads the sibling w4h-sample-fitbit-csv files so results can be compared with the catalogued Fitbit sample importer.',
+    'Fitbit — CSV export',
+    'Import user-supplied Fitbit CSV files. Notebook has a file chooser; in-app Select importer… drops your export (or the tiny test fixtures when no files are chosen). The large w4h-sample-fitbit-csv package is a separate Contributions listing for demos.',
     'notebook',
     ARRAY['notebook', 'cli']::text[],
     'python',
@@ -367,7 +367,7 @@ VALUES
   (
     'w4h-glucose-monitor-csv-file-importer',
     'usc-infolab',
-    'Glucose monitor CSV file importer',
+    'Glucose monitor — Dexcom Clarity or LibreLink CSV',
     'Import user-supplied Dexcom Clarity and FreeStyle LibreLink CSV exports via the API. Notebook file chooser; in-app Run uses synthetic fixtures from the repo (Kaggle column layouts cited in README, not bundled).',
     'notebook',
     ARRAY['notebook', 'cli']::text[],
@@ -380,7 +380,7 @@ VALUES
   (
     'w4h-data-recorder-csv-file-importer',
     'usc-infolab',
-    'Data recorder CSV file importer',
+    'Empatica E4 — E4 Connect or research CSVs (device discontinued 2025)',
     'Import user-supplied Empatica E4 exports: E4 Connect (headerless unix t0 + Hz), per-signal and merged research CSVs (nurse-stress, GalaxyPPG, pain-prediction). Notebook file chooser; in-app Run uses synthetic fixtures.',
     'notebook',
     ARRAY['notebook', 'cli']::text[],
@@ -393,7 +393,7 @@ VALUES
   (
     'w4h-embraceplus-csv-file-importer',
     'usc-infolab',
-    'EmbracePlus CSV file importer',
+    'Empatica EmbracePlus — Empatica Cloud download',
     'Import Empatica EmbracePlus Cloud per-minute biomarker CSVs (aggregated_per_minute under participant_data). Not E4 Connect and not Avro raw. Notebook file chooser; in-app Run uses synthetic Cloud-tree fixtures.',
     'notebook',
     ARRAY['notebook', 'cli']::text[],
@@ -1086,3 +1086,140 @@ CREATE TABLE IF NOT EXISTS w4h.test_sessions (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_test_sessions_open
   ON w4h.test_sessions (user_id) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_test_sessions_started ON w4h.test_sessions (started_at);
+
+-- ---------------------------------------------------------------------------
+-- Labs (ADR-036): a lab holds one or more teams and is run by its Admins.
+-- lab_members is the source of truth for Admin; team_members.role = 'team_admin' is kept as a
+-- copy on every team of the lab (lib/labs.js syncLabAdmins) so team-scoped checks stay valid.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS w4h.labs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug text UNIQUE NOT NULL,
+  name text NOT NULL,
+  wordmark text CHECK (wordmark IS NULL OR char_length(wordmark) <= 24),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS w4h.lab_members (
+  lab_id uuid NOT NULL REFERENCES w4h.labs(id) ON DELETE CASCADE,
+  user_id integer NOT NULL REFERENCES w4h.users(id) ON DELETE CASCADE,
+  role text NOT NULL DEFAULT 'admin' CHECK (role IN ('admin')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (lab_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lab_members_user ON w4h.lab_members (user_id);
+
+ALTER TABLE w4h.teams ADD COLUMN IF NOT EXISTS lab_id uuid REFERENCES w4h.labs(id) ON DELETE RESTRICT;
+CREATE INDEX IF NOT EXISTS idx_teams_lab_id ON w4h.teams (lab_id);
+
+-- Logo bytes live in the database so backups carry them (ADR-031). PNG, JPEG or WebP only.
+CREATE TABLE IF NOT EXISTS w4h.lab_branding (
+  lab_id uuid PRIMARY KEY REFERENCES w4h.labs(id) ON DELETE CASCADE,
+  logo bytea NOT NULL,
+  logo_mime text NOT NULL CHECK (logo_mime IN ('image/png', 'image/jpeg', 'image/webp')),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by integer REFERENCES w4h.users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS w4h.lab_ai_settings (
+  lab_id uuid PRIMARY KEY REFERENCES w4h.labs(id) ON DELETE CASCADE,
+  enabled boolean NOT NULL DEFAULT true,
+  anthropic_api_key_encrypted text,
+  anthropic_key_prefix text,
+  monthly_token_quota integer,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by integer REFERENCES w4h.users(id) ON DELETE SET NULL
+);
+
+-- Backfill: every team without a lab becomes its own lab (same id, name and slug).
+INSERT INTO w4h.labs (id, slug, name)
+SELECT t.id,
+       CASE WHEN EXISTS (SELECT 1 FROM w4h.labs l WHERE l.slug = t.slug)
+            THEN t.slug || '-' || left(t.id::text, 8) ELSE t.slug END,
+       t.name
+FROM w4h.teams t
+WHERE t.lab_id IS NULL
+ON CONFLICT (id) DO NOTHING;
+UPDATE w4h.teams t SET lab_id = t.id
+WHERE t.lab_id IS NULL AND EXISTS (SELECT 1 FROM w4h.labs l WHERE l.id = t.id);
+
+-- Whoever is team_admin on a team is an Admin of its lab; then every lab Admin is team_admin on
+-- every team of the lab. Both idempotent.
+INSERT INTO w4h.lab_members (lab_id, user_id, role)
+SELECT DISTINCT t.lab_id, tm.user_id, 'admin'
+FROM w4h.team_members tm
+JOIN w4h.teams t ON t.id = tm.team_id
+WHERE tm.role = 'team_admin' AND t.lab_id IS NOT NULL
+ON CONFLICT (lab_id, user_id) DO NOTHING;
+
+-- ADR-036: teams that share the same Admins are one lab. The 1:1 backfill above is only a
+-- bootstrap; merge backfill labs (lab.id = a team id) that have the identical admin set.
+-- A later "New lab" has a fresh uuid and is left alone.
+DO $$
+DECLARE
+  rec RECORD;
+BEGIN
+  FOR rec IN
+    WITH backfill AS (
+      SELECT l.id FROM w4h.labs l
+      WHERE EXISTS (SELECT 1 FROM w4h.teams t WHERE t.id = l.id)
+    ),
+    admin_sets AS (
+      SELECT lm.lab_id,
+             coalesce(string_agg(lm.user_id::text, ',' ORDER BY lm.user_id), '') AS admins
+      FROM w4h.lab_members lm
+      JOIN backfill b ON b.id = lm.lab_id
+      GROUP BY lm.lab_id
+    ),
+    ranked AS (
+      SELECT a.lab_id, a.admins,
+             row_number() OVER (
+               PARTITION BY a.admins
+               ORDER BY (br.lab_id IS NOT NULL) DESC, l.created_at ASC, l.id ASC
+             ) AS rn
+      FROM admin_sets a
+      JOIN w4h.labs l ON l.id = a.lab_id
+      LEFT JOIN w4h.lab_branding br ON br.lab_id = l.id
+      WHERE a.admins <> ''
+    )
+    SELECT r.lab_id AS drop_id, k.lab_id AS keep_id
+    FROM ranked r
+    JOIN ranked k ON k.admins = r.admins AND k.rn = 1
+    WHERE r.rn > 1
+  LOOP
+    UPDATE w4h.teams SET lab_id = rec.keep_id, updated_at = CURRENT_TIMESTAMP
+     WHERE lab_id = rec.drop_id;
+    INSERT INTO w4h.lab_members (lab_id, user_id, role)
+    SELECT rec.keep_id, user_id, role FROM w4h.lab_members WHERE lab_id = rec.drop_id
+    ON CONFLICT (lab_id, user_id) DO NOTHING;
+    INSERT INTO w4h.lab_branding (lab_id, logo, logo_mime, updated_at, updated_by)
+    SELECT rec.keep_id, logo, logo_mime, updated_at, updated_by
+    FROM w4h.lab_branding WHERE lab_id = rec.drop_id
+    ON CONFLICT (lab_id) DO NOTHING;
+    INSERT INTO w4h.lab_ai_settings (lab_id, enabled, anthropic_api_key_encrypted, anthropic_key_prefix,
+                                     monthly_token_quota, updated_at, updated_by)
+    SELECT rec.keep_id, enabled, anthropic_api_key_encrypted, anthropic_key_prefix,
+           monthly_token_quota, updated_at, updated_by
+    FROM w4h.lab_ai_settings WHERE lab_id = rec.drop_id
+    ON CONFLICT (lab_id) DO NOTHING;
+    DELETE FROM w4h.labs WHERE id = rec.drop_id;
+  END LOOP;
+END $$;
+
+INSERT INTO w4h.team_members (team_id, user_id, role)
+SELECT t.id, lm.user_id, 'team_admin'
+FROM w4h.lab_members lm
+JOIN w4h.teams t ON t.lab_id = lm.lab_id
+ON CONFLICT (team_id, user_id) DO UPDATE SET role = 'team_admin';
+
+-- AI settings move from team to lab; the first team in the lab with a key wins.
+INSERT INTO w4h.lab_ai_settings (lab_id, enabled, anthropic_api_key_encrypted, anthropic_key_prefix,
+                                 monthly_token_quota, updated_at, updated_by)
+SELECT DISTINCT ON (t.lab_id) t.lab_id, s.enabled, s.anthropic_api_key_encrypted, s.anthropic_key_prefix,
+       s.monthly_token_quota, s.updated_at, s.updated_by
+FROM w4h.team_ai_settings s
+JOIN w4h.teams t ON t.id = s.team_id
+WHERE t.lab_id IS NOT NULL
+ORDER BY t.lab_id, (s.anthropic_api_key_encrypted IS NULL), s.updated_at DESC
+ON CONFLICT (lab_id) DO NOTHING;

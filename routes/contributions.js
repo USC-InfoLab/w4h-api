@@ -23,7 +23,7 @@ import {
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
 import { query } from '../db.js';
 import { listMeasures, addMeasure, resolveMeasure, ProvenanceError } from '../lib/signal-provenance.js';
-import { acceptsFileUpload, fileInputForSlug } from '../lib/contribution-inputs.js';
+import { acceptsFileUpload, fileInputForSlug, samplePackageForSlug } from '../lib/contribution-inputs.js';
 
 const router = express.Router();
 
@@ -34,9 +34,14 @@ function requireSuperAdmin(req, res, next) {
   next();
 }
 
-function withFileInput(row) {
+function withPackageMeta(row) {
   const fileInput = fileInputForSlug(row?.slug);
-  return fileInput ? { ...row, file_input: fileInput } : row;
+  const samplePackage = samplePackageForSlug(row?.slug);
+  let out = row;
+  if (fileInput) out = { ...out, file_input: fileInput };
+  // Sample-package importers: Select importer… shows the paired sample's manifest copy.
+  if (samplePackage && !fileInput) out = { ...out, sample_package: samplePackage };
+  return out;
 }
 
 function extensionsFor(upload) {
@@ -46,11 +51,11 @@ function extensionsFor(upload) {
 
 function presentRows(rows, req) {
   const includeAdminFields = isSuperAdmin(req.user?.role);
-  return rows.map((row) => withFileInput(presentContribution(row, { includeAdminFields })));
+  return rows.map((row) => withPackageMeta(presentContribution(row, { includeAdminFields })));
 }
 
 function presentRow(row, req) {
-  return withFileInput(presentContribution(row, { includeAdminFields: isSuperAdmin(req.user?.role) }));
+  return withPackageMeta(presentContribution(row, { includeAdminFields: isSuperAdmin(req.user?.role) }));
 }
 
 router.get('/', authenticateJwtOrApiKey, list);

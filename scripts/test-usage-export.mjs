@@ -160,13 +160,11 @@ assert.ok(later.json.rows.length > preview.json.rows.length, 'without window_end
 const csv = await call('GET', '/config/usage-export?days=1&format=csv', { token: tokens.person, raw: true });
 assert.equal(csv.status, 200);
 assert.match(csv.headers.get('content-type'), /^text\/csv/);
-assert.match(csv.headers.get('content-disposition'), /^attachment; filename="w4h-usage-[0-9a-f]{8}-\d{4}-\d{2}-\d{2}\.csv"$/);
+assert.match(csv.headers.get('content-disposition'), /^attachment; filename="w4h-usage-[0-9a-f]{8}-tester-u\d+-\d{4}-\d{2}-\d{2}\.csv"$/);
 const csvLines = csv.text.trim().split('\n');
-for (const k of ['schema', 'install_id', 'version', 'db_mode', 'scope', 'window_days', 'window_from', 'window_to', 'row_count']) {
-  assert.ok(csvLines.some((l) => l.startsWith(`# ${k}=`)), `CSV meta line ${k}`);
-}
+assert.equal(csvLines[0], ROW_KEYS.join(','));
 assert.ok(!csv.text.includes('[object Object]'));
-assert.ok(csvLines.includes(ROW_KEYS.join(',')));
+assert.ok(!csvLines.some((l) => l.startsWith('# ')));
 
 // Send.
 const status = (await call('GET', '/config/status')).json;

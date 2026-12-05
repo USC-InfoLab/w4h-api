@@ -25,6 +25,7 @@ import { normalizeClientUsageEvent, recordUsageEventSafe } from '../lib/utils/us
 import { writeAuditLog, writeAuditLogSafe } from '../lib/utils/audit.js';
 import { envFilePath, envExamplePath } from '../lib/env-path.js';
 import { buildUsageExport, clampDays, clampWindowEnd, toCsv } from '../lib/usage-export.js';
+import { DEFAULT_ANALYSIS_KEYS } from '../lib/project-analyses.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -492,6 +493,7 @@ async function getTeamHome(req, res) {
           members_invited: 0,
           projects: 0,
           datasets: 0,
+          analyses: 0,
           shares_out: 0,
           shares_in: 0,
           projects_without_docs: 0,
@@ -511,6 +513,7 @@ async function getTeamHome(req, res) {
       membersRes,
       projectsRes,
       datasetsRes,
+      analysesRes,
       sharesOutRes,
       sharesInRes,
       invitesRes,
@@ -544,6 +547,21 @@ async function getTeamHome(req, res) {
          FROM w4h.datasets
          WHERE team_id = ANY($1::uuid[])`,
         [teamIds]
+      ).catch(() => ({ rows: [{ n: 0 }] })),
+      query(
+        `SELECT (
+            (SELECT COUNT(*)::int FROM w4h.projects p
+              WHERE p.team_id = ANY($1::uuid[]) AND p.status = 'active') * $2
+            - (SELECT COUNT(*)::int FROM w4h.project_analyses pa
+               JOIN w4h.projects p ON p.id = pa.project_id
+               WHERE p.team_id = ANY($1::uuid[]) AND p.status = 'active'
+                 AND pa.hidden AND pa.analysis_key = ANY($3::text[]))
+            + (SELECT COUNT(*)::int FROM w4h.project_analyses pa
+               JOIN w4h.projects p ON p.id = pa.project_id
+               WHERE p.team_id = ANY($1::uuid[]) AND p.status = 'active'
+                 AND NOT pa.hidden AND NOT (pa.analysis_key = ANY($3::text[])))
+          )::int AS n`,
+        [teamIds, DEFAULT_ANALYSIS_KEYS.length, DEFAULT_ANALYSIS_KEYS]
       ).catch(() => ({ rows: [{ n: 0 }] })),
       query(
         `SELECT COUNT(*)::int AS n
@@ -596,6 +614,7 @@ async function getTeamHome(req, res) {
         members_invited: members.invited ?? 0,
         projects: projectsRes.rows[0]?.n ?? 0,
         datasets: datasetsRes.rows[0]?.n ?? 0,
+        analyses: analysesRes.rows[0]?.n ?? 0,
         shares_out: sharesOutRes.rows[0]?.n ?? 0,
         shares_in: sharesInRes.rows[0]?.n ?? 0,
         projects_without_docs: docsGapRes.rows[0]?.n ?? 0,
@@ -677,7 +696,12 @@ async function requireUsageExportScope(req, res, next) {
   }
 }
 
-async function usageExportFile({ days: daysInput, format: formatInput, windowEnd }, { teamIds }) {
+function testerFilenameToken(user) {
+  const id = Number.parseInt(String(user?.id ?? ''), 10);
+  return Number.isFinite(id) && id > 0 ? `tester-u${id}` : 'tester-unknown';
+}
+
+async function usageExportFile({ days: daysInput, format: formatInput, windowEnd }, { teamIds }, user) {
   const days = clampDays(daysInput);
   const format = formatInput === 'csv' ? 'csv' : 'json';
   const installId = await getInstallId();
@@ -691,10 +715,11 @@ async function usageExportFile({ days: daysInput, format: formatInput, windowEnd
     teamIds,
   });
   const date = new Date().toISOString().slice(0, 10);
+  const tester = testerFilenameToken(user);
   return {
     format,
     meta,
-    filename: `w4h-usage-${installId.slice(0, 8)}-${date}.${format}`,
+    filename: `w4h-usage-${installId.slice(0, 8)}-${tester}-${date}.${format}`,
     contentType: format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json',
     body: format === 'csv' ? toCsv(meta, rows) : JSON.stringify({ meta, columns, rows }, null, 2),
   };
@@ -712,7 +737,8 @@ async function getUsageExport(req, res) {
   try {
     const file = await usageExportFile(
       { days: req.query.days, format: req.query.format, windowEnd: req.query.window_end },
-      req.usageScope
+      req.usageScope,
+      req.user
     );
     writeAuditLogSafe(req, { action: 'usage.exported', resourceType: 'usage_events', details: exportAuditDetails(file) });
     res.set('Content-Type', file.contentType);
@@ -748,7 +774,8 @@ async function postUsageExportSend(req, res) {
     // runs up with test times themselves); `days` in the body is ignored.
     const file = await usageExportFile(
       { days: 'all', format: req.body.format, windowEnd: req.body.window_end },
-      req.usageScope
+      req.usageScope,
+      req.user
     );
     const { meta } = file;
     // Large histories are gzipped so the mail relay's size limit holds.
@@ -1201,8 +1228,10 @@ async function getUsage(req, res) {
 
 /**
  * GET /config/audit-log — HIPAA audit ledger (H-11 / ADR-011).
- * Super admin: unscoped. Admin: pass project_id (own study only).
- * Query: days|from&to, action, resource_type, user_id, q, project_id, page, limit, format=json|csv
+ * Super admin: unscoped. Team admin of the project's team: pass project_id.
+ * Project owners do not browse the raw ledger (ADR-004, H-09b: IRB access report instead).
+ * Query: days|from&to, action, resource_type, user_id, q, project_id, include_audit_views,
+ *        page, limit, format=json|csv
  */
 async function canReadProjectAudit(user, projectRef) {
   if (!user || !projectRef) return null;
@@ -1222,11 +1251,6 @@ async function canReadProjectAudit(user, projectRef) {
     );
     if (tm.rows[0]?.role === 'team_admin') return row;
   }
-  const mem = await query(
-    `SELECT role FROM w4h.project_members WHERE project_id = $1::uuid AND user_id = $2`,
-    [row.id, user.id]
-  );
-  if (mem.rows[0]?.role === 'owner') return row;
   return null;
 }
 
@@ -1276,6 +1300,10 @@ async function getAuditLog(req, res) {
     if (action) {
       params.push(action);
       where.push(`a.action = $${params.length}`);
+    } else if (!['1', 'true'].includes(String(req.query.include_audit_views || '').toLowerCase())) {
+      // Opening or exporting this page writes audit.view / audit.export rows; hide them by
+      // default so they do not drown the access events. Filter by action to see them.
+      where.push(`a.action NOT IN ('audit.view', 'audit.export')`);
     }
     if (resourceType) {
       params.push(resourceType);
@@ -2144,7 +2172,7 @@ async function runInitBuiltin(req, res, { started, name, email, password, loadSa
           hash: bcrypt.hashSync(password, rounds),
           role: USER_ROLES.PROJECT_USER,
         });
-        team = await insertTeamWithAdmin(run, { name: `${name}'s team`, userId: personId });
+        team = await insertTeamWithAdmin(run, { name: `${name}'s lab`, userId: personId });
         await run(
           `INSERT INTO w4h.install_settings (key, value) VALUES ('install_owner', $1)
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
