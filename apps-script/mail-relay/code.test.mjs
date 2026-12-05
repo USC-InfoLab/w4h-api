@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { loadRelay } from './gas-mock.mjs';
 
-const { ctx, sheets, sent, props, state, errors, post } = loadRelay();
+const { ctx, sheets, sent, props, state, errors, logs, post } = loadRelay();
+// the last Executions line of a level, parsed: `W4H relay: {...}`
+const exec = (lines) => JSON.parse(lines.at(-1).replace(/^W4H relay: /, ''));
 
 let n = 0; const ok = (c, m) => { assert.ok(c, m); n++; };
 ctx.setupSheets();
@@ -18,9 +20,16 @@ ok(/[a-df]/.test(tokA.split('_')[1]), 'tester id keeps a letter, so Sheets store
 const base = { to: 'pi@usc.edu', subject: 'Your W4H sign-in code', text: 'Code 654321' };
 ok(post({ ...base, token: tokA }).ok === true, 'sends with a valid token');
 ok(sent[0].o.name === 'W4H Pilot' && sent[0].to === 'pi@usc.edu', 'sends as W4H Pilot');
-ok(post({ ...base }).status === 401, 'missing token');
+// Executions: one line per request with who and what (the Log row's fields), never subjects or addresses
+const idA = tokA.split('_')[1];
+ok(JSON.stringify(exec(logs)) === JSON.stringify({ tester_id: idA, outcome: 'sent', recipients: 1, domains: 'usc.edu', attachments: 0 }) && !logs.at(-1).includes('pi@usc.edu') && !logs.at(-1).includes('sign-in'), 'a clean send: one Executions info line, metadata only');
+ok(post({ ...base }).status === 401 && exec(errors).tester_id === '' && exec(errors).outcome === 'unauthorized', 'missing token');
+const nLogs = logs.length;
 ok(post({ ...base, token: tokA.slice(0, -1) + 'x' }).status === 401, 'wrong secret');
+ok(JSON.stringify(exec(errors)) === JSON.stringify({ tester_id: idA, outcome: 'unauthorized', recipients: 0, domains: '', attachments: 0, status: 401, error: 'Invalid or revoked relay token' }) && sheets.Log.rows.at(-1)[1] === idA && logs.length === nLogs, 'refused token: Executions error line and Log row name the tester id the token names, never its secret');
+ok(!errors.at(-1).includes(tokA.split('_')[2].slice(0, -1)), 'the token secret is never logged');
 ok(post({ ...base, token: tokA, to: 'x@ucla.edu' }).status === 403, 'other domain blocked');
+ok(exec(errors).tester_id === idA && exec(errors).status === 403 && /ucla\.edu/.test(exec(errors).error), 'refusal: Executions error line names the tester and the reason');
 ok(post({ ...base, token: tokA, to: 'x@usc.edu.evil.com' }).status === 403, 'look-alike domain blocked');
 ok(post({ ...base, token: tokA, to: 'lab@med.usc.edu' }).ok, 'subdomain allowed');
 // per-tester extra + global address
@@ -62,7 +71,9 @@ r = post({ ...base, token: tokA, to: 'x@ucla.edu' }); ok(r.status === 403 && /Lo
 sheets.Log.failWrites = false;
 const tab = sheets.Log; delete sheets.Log; r = post({ ...base, token: tokA }); sheets.Log = tab;
 ok(r.ok && r.warning === 'the relay Sheet has no Log tab', 'no Log tab: sent + warning');
-ok(errors.some((l) => /the relay Sheet has no Log tab/.test(l)), 'the warning is written to Executions');
+ok(exec(errors).outcome === 'sent' && exec(errors).tester_id === idA && exec(errors).warning === 'the relay Sheet has no Log tab', 'no Log tab: Executions still has the row, at error level, with the warning');
+state.propsThrow = true; sheets.Log.failWrites = true; r = post({ ...base, token: tokA }); state.propsThrow = false; sheets.Log.failWrites = false;
+ok(r.ok && r.warning === 'the relay could not add this message to the daily count (Properties write failed); the relay could not write its Log row (Sheets write failed)', 'count and Log both fail: sent, both warnings joined');
 state.releaseThrows = true; r = post({ ...base, token: tokA }); state.releaseThrows = false;
 ok(r.ok === true && logged() === 'sent', 'a lock release that throws after a send still answers sent');
 // quotas, send error, internal error, bad JSON
@@ -75,6 +86,7 @@ ok(r.status === 500 && /internal error: Properties read failed/.test(r.error) &&
 for (const name of ['Testers', 'Allowed']) {
   const n1 = sent.length; const t = sheets[name]; delete sheets[name]; r = post({ ...base, token: tokA }); sheets[name] = t;
   ok(r.status === 500 && r.error === `The relay hit an internal error: the relay Sheet has no ${name} tab` && logged() === 'error' && sent.length === n1, `no ${name} tab: 500 naming it, error row, nothing sent`);
+  ok(exec(errors).outcome === 'error' && exec(errors).tester_id === idA && exec(errors).status === 500, `no ${name} tab: Executions names whose request it was`);
 }
 ok(post('{nope').status === 400 && logged() === 'rejected_400', 'bad JSON leaves a row');
 ok(post({ ...base, token: tokA, attachments: [{ filename: 'a.csv', content_base64: 'not base64!' }] }).status === 400, 'bad base64: 400');
@@ -108,7 +120,9 @@ ok(!logText.includes('654321') && !logText.includes('sign-in') && !logText.inclu
   ];
   for (const [body, status, outcome, re] of cases) {
     const rows = s.sheets.Log.rows.length; const res = s.post(body); const row = s.sheets.Log.rows.at(-1);
+    const line = JSON.parse(s.errors.at(-1).replace(/^W4H relay: /, ''));
     ok(res.ok === false && res.status === status && re.test(res.error) && s.sheets.Log.rows.length === rows + 1 && row[2] === outcome && row.length === 6 && s.sent.length === 0, `${outcome} (${status}): reason and one Log row`);
+    ok(line.outcome === outcome && line.status === status && line.error === res.error, `${outcome} (${status}): one Executions error line with the reason`);
   }
   ok(s.post({ ...base, token: tok, attachments: files(8 * 1024 * 1024) }).ok === true, 'exactly 8 MiB of attachments is accepted');
 }

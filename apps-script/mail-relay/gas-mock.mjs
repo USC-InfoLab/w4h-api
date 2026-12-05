@@ -14,7 +14,8 @@ class Sheet { constructor() { this.rows = []; this.failWrites = false; } getLast
 /**
  * A fresh relay: `ctx` holds Code.gs's globals, `sheets` the tabs by name (a sheet's `failWrites` makes its
  * appendRow throw), `sent` each message MailApp accepted as { to, s, b, o } (recipients, subject, body, options),
- * `props` the Script Properties, `errors` the console.error lines (Executions in Apps Script), and `state` steers
+ * `props` the Script Properties, `logs` and `errors` the console.log and console.error lines (Executions in Apps
+ * Script), and `state` steers
  * the services: `quota` and `sendThrows` (MailApp), `propsThrow` (setProperty), `propsReadThrow` (getProperty),
  * `lockBusy` and `releaseThrows` (LockService), `uuids` (what getUuid returns first). `post(body)` calls doPost
  * the way the web app receives a JSON POST and returns the parsed answer.
@@ -24,6 +25,7 @@ export function loadRelay() {
   const ss = { getSheetByName: (n) => sheets[n] || null, insertSheet: (n) => (sheets[n] = new Sheet()) };
   const sent = [];
   const errors = [];
+  const logs = [];
   const state = { quota: 100, sendThrows: false, propsThrow: false, propsReadThrow: false, lockBusy: false, releaseThrows: false, uuids: [] };
   const props = new Map();
   const ctx = {
@@ -46,10 +48,10 @@ export function loadRelay() {
     }) },
     LockService: { getScriptLock: () => ({ tryLock: () => !state.lockBusy, releaseLock() { if (state.releaseThrows) throw new Error('Lock release failed'); } }) },
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (t) => ({ t, setMimeType() { return this; } }) },
-    console: { ...console, error: (...a) => errors.push(a.map(String).join(' ')) },
+    console: { ...console, log: (...a) => logs.push(a.map(String).join(' ')), error: (...a) => errors.push(a.map(String).join(' ')) },
   };
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(new URL('./Code.gs', import.meta.url), 'utf8'), ctx);
   const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: typeof body === 'string' ? body : JSON.stringify(body) } }).t);
-  return { ctx, sheets, sent, props, state, errors, post };
+  return { ctx, sheets, sent, props, state, errors, logs, post };
 }

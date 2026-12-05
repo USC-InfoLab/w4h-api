@@ -6,16 +6,19 @@
  * W4H team manages lives in the Sheet:
  *   Testers  — one row per pilot install: id, name, token hash, daily limit, active, extra allowed
  *   Allowed  — recipient domains (usc.edu) or single addresses allowed for every install
- *   Log      — one row per request: time, tester id, outcome, recipient count, recipient domains,
- *              attachment count. Never subjects, bodies or addresses.
+ *   Log      — one row per request: time, tester id (for `unauthorized` and `error`, the id the token names), outcome,
+ *              recipient count, recipient domains, attachment count. Never subjects, bodies or addresses.
  * Menu "W4H relay" issues and revokes tokens. Edits to the Sheet apply to the next email.
  *
  * Request (POST, JSON): { token, to, subject, text?, html?, reply_to?,
  *                         attachments?: [{ filename, content_type, content_base64 }] }
  * Answer (always HTTP 200 from Apps Script): { ok: true, message_id: null } or { ok: false, status, error }.
  * The API counts a send only when `message_id` is present, so keep the key. Either answer may carry
- * `warning`: a problem after the send or the refusal (the daily count or the Log row could not be written).
+ * `warning`: after a send, the daily count or the Log row could not be written; after a refusal, the Log row.
  * The warning is logged (Executions here, the API's log there), never shown to the tester.
+ * Every request also writes one line to Executions, `W4H relay: {...}`: the Log row's fields plus the answer's
+ * status, error and warning (error level unless it was a clean send), so whose request failed and why is there
+ * even when the Log tab is not.
  * GET answers { ok: true, service, version }.
  */
 
@@ -30,7 +33,7 @@ var MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 var SENDER_NAME = 'W4H Pilot';
 // Bump on every change (yyyy-mm-dd.n). GET on the /exec URL answers it, which shows the code a
 // deployment serves after `clasp update-deployment` (see README.md).
-var RELAY_VERSION = '2026-12-03.1';
+var RELAY_VERSION = '2026-12-04.1';
 
 // ---------------------------------------------------------------------------
 // Sheet setup and menu
@@ -243,26 +246,35 @@ function usageKey(id) {
   return 'usage:' + new Date().toISOString().slice(0, 10) + ':' + id;
 }
 
-/** Writes one Log row. Never throws; returns '' or the reason the row is missing. */
-function logRow(testerId, outcome, msg) {
+/** The tester id a token names, before it is checked ('' if none): whose request a refused one was. */
+function tokenId(token) {
+  var m = /^w4hmr_([a-f0-9]{8})_/.exec(String(token || '').trim());
+  return m ? m[1] : '';
+}
+
+/** Appends one Log row. Never throws; returns '' or the reason the row is missing. */
+function logRow(row) {
   try {
     var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_LOG);
     if (!sheet) return 'the relay Sheet has no Log tab';
-    var to = msg ? msg.to : [];
-    var domains = to.map(function (a) { return a.split('@')[1].toLowerCase(); })
-      .filter(function (d, i, arr) { return arr.indexOf(d) === i; });
-    sheet.appendRow([new Date().toISOString(), testerId, outcome, to.length, domains.join(' '), msg ? msg.blobs.length : 0]);
+    sheet.appendRow(row);
     return '';
   } catch (e) {
     return 'the relay could not write its Log row (' + e.message + ')';
   }
 }
 
-/** Logs the outcome, adds a Log problem to the answer's warning, writes any warning to Executions, returns the answer. */
+/** Writes the request's Log row and its Executions line (a Log problem joins the warning), then returns the answer. */
 function done(answer, testerId, outcome, msg) {
-  var reason = logRow(testerId, outcome, msg);
+  var to = msg ? msg.to : [];
+  var domains = to.map(function (a) { return a.split('@')[1].toLowerCase(); })
+    .filter(function (d, i, arr) { return arr.indexOf(d) === i; }).join(' ');
+  var attachments = msg ? msg.blobs.length : 0;
+  var reason = logRow([new Date().toISOString(), testerId, outcome, to.length, domains, attachments]);
   if (reason) answer.warning = answer.warning ? answer.warning + '; ' + reason : reason;
-  if (answer.warning) console.error('W4H relay: ' + answer.warning);
+  var line = 'W4H relay: ' + JSON.stringify({ tester_id: testerId, outcome: outcome, recipients: to.length, domains: domains,
+    attachments: attachments, status: answer.status, error: answer.error, warning: answer.warning });
+  if (answer.ok && !answer.warning) console.log(line); else console.error(line);
   return answer;
 }
 
@@ -272,7 +284,7 @@ function json(obj) {
 
 function handleSend(body) {
   var tester = authenticate(body && body.token);
-  if (!tester) return done(fail(401, 'Invalid or revoked relay token'), '', 'unauthorized', null);
+  if (!tester) return done(fail(401, 'Invalid or revoked relay token'), tokenId(body && body.token), 'unauthorized', null);
   var msg = validateMessage(body, tester);
   if (!msg.ok) return done(msg, tester.id, 'rejected_' + msg.status, null);
 
@@ -326,7 +338,7 @@ function doPost(e) {
     return json(handleSend(body));
   } catch (err) {
     console.error(err.stack);
-    return json(done(fail(500, 'The relay hit an internal error: ' + err.message), '', 'error', null));
+    return json(done(fail(500, 'The relay hit an internal error: ' + err.message), tokenId(body && body.token), 'error', null));
   }
 }
 
