@@ -1743,12 +1743,12 @@ async function postMailerTest(req, res) {
       success: true,
       message: hasOverride
         ? `Test email sent to ${to} using the form values (not saved yet).`
-        : `Test email sent to ${to}`
+        : `Test email sent to ${to}.`
     });
   } catch (error) {
     return res.status(500).json({
       success: false,
-      error: 'SMTP test failed',
+      error: error.code === 'W4H_RELAY' ? 'W4H mail relay test failed' : 'SMTP test failed',
       details: error.message
     });
   }

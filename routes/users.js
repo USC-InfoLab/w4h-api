@@ -1617,7 +1617,11 @@ async function sendLoginCode(req, res) {
     } catch (mailError) {
       console.error('sendLoginCode mail error:', mailError);
       return res.status(502).json({
-        error: { message: 'Could not send email. Check SMTP settings or try signing in with your password.' }
+        error: {
+          message: mailError.code !== 'W4H_RELAY'
+            ? 'Could not send email. Check SMTP settings or try signing in with your password.'
+            : mailError.mayHaveSent ? mailError.message : `Could not send the sign-in code. ${mailError.message}`
+        }
       });
     }
 

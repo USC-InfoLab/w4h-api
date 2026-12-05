@@ -79,8 +79,8 @@ Run from repository root (`w4h-api/`).
 | `npm start` | Run API (`app.js`, `PORT` from `.env`, default **2026**) |
 | `npm run start:sample` | API against DB `w4h-sample` |
 | `npm run index:api` | Regenerate `API_INDEX.md` after route/mount changes |
-| `npm test` | **Stub only** — does not run real tests |
-| `node --test lib/sql-ident.test.js` | The one unit-test file (identifier validation/quoting used by ingest and the SQL engine) |
+| `npm test` | `node --test` over `lib/**/*.test.js` and `apps-script/**/*.test.mjs` (the mail relay's `Code.gs` and its contract with `lib/mailer.js`) |
+| `node --test lib/sql-ident.test.js` | Run one test file (here: identifier validation/quoting used by ingest and the SQL engine) |
 | `node scripts/smoke-test-csv-batch-insert.mjs` | Self-check of the `csv-batch` insert path against the `.env` database; creates and drops its own scratch dataset |
 | `node scripts/ensure-user-projects.mjs` | One-off repair: creates/backfills legacy `w4h.user_projects` on older databases |
 | `node bin/w4h` | CLI help |
@@ -273,7 +273,7 @@ Before considering work **done**:
 - [ ] Routes/mounts changed → `npm run index:api`, `API_INDEX.md` updated and committed
 - [ ] DDL changed → `data/schema.sql` (+ ACL file if needed) aligned with handlers
 - [ ] No secrets in diff (`.env`, keys, tokens)
-- [ ] Manually exercised changed endpoints (no automated suite)
+- [ ] `npm test` passes; manually exercised changed endpoints (the suite covers only `lib/**/*.test.js` and the mail relay)
 - [ ] Product-visible behavior → sibling `w4h-app` / `w4h-docs` tracked or noted in PR
 - [ ] Did not regenerate `API_INDEX.md` on every `npm start`
 
@@ -303,6 +303,7 @@ Do **not** without explicit human/ADR approval:
 | Mount `routes/data.js` / `routes/subjects.js` | Legacy; unmounted intentionally |
 | Commit `.env` or expose API keys in logs/responses | Security |
 | Hand-edit endpoint lists in `API_INDEX.md` | Generated file |
+| Create, delete or archive a deployment of the live mail relay (`apps-script/mail-relay/`) | Every tester's kit holds its `/exec` address; see `apps-script/mail-relay/README.md` for the update-only procedure (`clasp update-deployment`) |
 | Weaken auth middleware defaults on existing routes | ACL regression risk |
 | Create git commits or push unless the user asked | User workflow |
 
