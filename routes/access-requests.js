@@ -301,8 +301,8 @@ async function fulfillRequest(req, res) {
       sendMail({
         to: request.email,
         subject: 'Your W4H access request was approved',
-        text: `Hello ${request.name},\n\nYour W4H access request was approved. Sign in at ${appBaseUrl()} and create your team.\n`,
-        html: `<p>Hello ${escapeHtml(request.name)},</p><p>Your W4H access request was approved. <a href="${appBaseUrl()}">Sign in</a> and create your team.</p>`,
+        text: `Hello ${request.name},\n\nYour W4H access request was approved. Sign in at ${appBaseUrl()} and name your lab.\n`,
+        html: `<p>Hello ${escapeHtml(request.name)},</p><p>Your W4H access request was approved. <a href="${appBaseUrl()}">Sign in</a> and name your lab.</p>`,
       }).catch((e) => console.warn('access request approve mail failed:', e.message));
     }
 

@@ -154,7 +154,7 @@ function authenticateJwtOrApiKey(req, res, next) {
 
 const sign = function (user) {
   // Preferences change while the token is valid; keep them out of the claims.
-  const { preferences, ...claims } = user || {};
+  const { preferences, labs, ...claims } = user || {};
   return jwt.sign(claims, process.env.TOKEN_SECRET, { expiresIn: 86400 });
 };
 

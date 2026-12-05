@@ -710,6 +710,7 @@ async function listProjects(req, res) {
       SELECT p.id, p.slug, p.name, p.description, p.status, p.visibility,
              p.irb_protocol_id, p.irb_expiry_date, p.team_id,
              t.name AS team_name, t.slug AS team_slug,
+             t.lab_id::text AS lab_id, l.name AS lab_name,
              p.created_at, p.updated_at,
              (
                SELECT pm.role
@@ -719,6 +720,7 @@ async function listProjects(req, res) {
              ) AS my_role
       FROM w4h.projects p
       LEFT JOIN w4h.teams t ON t.id = p.team_id
+      LEFT JOIN w4h.labs l ON l.id = t.lab_id
     `;
     const params = [userId];
     const conditions = [];
@@ -796,10 +798,13 @@ async function getProjectOverview(req, res) {
               u.name AS created_by_name,
               u.email AS created_by_email,
               t.name AS team_name,
-              t.slug AS team_slug
+              t.slug AS team_slug,
+              t.lab_id::text AS lab_id,
+              l.name AS lab_name
        FROM w4h.projects p
        LEFT JOIN w4h.users u ON u.id = p.created_by
        LEFT JOIN w4h.teams t ON t.id = p.team_id
+       LEFT JOIN w4h.labs l ON l.id = t.lab_id
        WHERE p.id = $1::uuid`,
       [projectId]
     );

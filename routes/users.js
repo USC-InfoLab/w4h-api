@@ -31,6 +31,12 @@ import {
   canManageTeamAsync,
   userHasTeamAdminMembership,
 } from '../lib/utils/user.js';
+import {
+  isLabAdmin,
+  addLabAdmin,
+  listLabsForUser,
+  reconcileLabAdminsForUser,
+} from '../lib/labs.js';
 
 const SCHEMA = 'w4h';
 const TABLE = 'users';
@@ -176,6 +182,8 @@ async function syncUserTeams(userId, teamsInput = [], defaultRole = TEAM_MEMBER_
       [userId, t.team_id, t.role]
     );
   }
+  // Admin is a lab role (ADR-036): carry these team roles to the user's labs.
+  await reconcileLabAdminsForUser(query, userId);
   return teams;
 }
 
@@ -293,6 +301,7 @@ export async function buildUserSessionInfo(user) {
     team_ids: teamIds,
     team_id: teamIds[0] || null,
     team_memberships: memberships,
+    labs: await listLabsForUser(user.id),
     caps: await authCapabilities(user),
     // Not signed into the JWT (auth.sign strips it). Never let it block sign-in.
     preferences: await loadPreferences(user.id).catch(() => ({})),
@@ -308,7 +317,7 @@ function roles(req, res) {
       ? [USER_ROLES.TEAM_ADMIN]
       : rolesAssignableBy(req.user.role);
     if (!allowed.length && await canManageTeamAsync(req.user) && !isSuperAdmin(req.user.role)) {
-      allowed = [USER_ROLES.PROJECT_USER];
+      allowed = [USER_ROLES.TEAM_ADMIN, USER_ROLES.PROJECT_USER];
     }
     res.json(allowed.map((value) => ({
       value,
@@ -848,6 +857,18 @@ async function addUser(req, res) {
     const defaultMemberRole = roleImpliesTeamAdmin(role)
       ? TEAM_MEMBER_ROLES.TEAM_ADMIN
       : TEAM_MEMBER_ROLES.MEMBER;
+    // Invite Admin to a lab (ADR-036): they become Admin of the lab, so of every team in it.
+    const inviteLabId = roleImpliesTeamAdmin(role) && user.lab_id ? String(user.lab_id) : null;
+    if (inviteLabId) {
+      if (isSuperAdmin(req.user.role) || !(await isLabAdmin(req.user, inviteLabId))) {
+        return res.status(403).json({ error: 'You are not an Admin of that lab' });
+      }
+      const labTeams = await query(
+        `SELECT id::text AS id FROM ${SCHEMA}.teams WHERE lab_id = $1::uuid`,
+        [inviteLabId]
+      );
+      user.teams = labTeams.rows.map((t) => ({ team_id: t.id, role: TEAM_MEMBER_ROLES.TEAM_ADMIN }));
+    }
     const teams = normalizeTeamsWithRoles(
       user.teams ?? user.team_memberships ?? user.team_ids ?? user.team_id,
       defaultMemberRole
@@ -888,7 +909,7 @@ async function addUser(req, res) {
 
     let allowed = rolesAssignableBy(req.user.role);
     if (!allowed.length && !isSuperAdmin(req.user.role) && (await canManageTeamAsync(req.user))) {
-      allowed = [USER_ROLES.PROJECT_USER];
+      allowed = [USER_ROLES.TEAM_ADMIN, USER_ROLES.PROJECT_USER];
     }
     if (!allowed.includes(role)) {
       return res.status(403).json({ error: 'Cannot assign this role' });
@@ -905,15 +926,17 @@ async function addUser(req, res) {
       }
     }
 
+    const storedRole = isSuperAdmin(role) ? USER_ROLES.SUPER_ADMIN : USER_ROLES.PROJECT_USER;
     const insertResult = await query(
       `INSERT INTO ${SCHEMA}.${TABLE} (name, email, password, role, status, can_create_teams)
        VALUES ($1, $2, NULL, $3, 'invited', $4)
        RETURNING id, role`,
-      [name, email, provisionsNewAdmin ? USER_ROLES.PROJECT_USER : role, provisionsNewAdmin]
+      [name, email, storedRole, provisionsNewAdmin]
     );
 
     const newUserId = insertResult.rows[0].id;
     await syncUserTeams(newUserId, teams, defaultMemberRole);
+    if (inviteLabId) await addLabAdmin(query, inviteLabId, newUserId);
     if (!isSuperAdmin(role) && !provisionsNewAdmin) {
       await syncPlatformRoleFromMemberships(newUserId, role);
     }
@@ -942,7 +965,7 @@ async function addUser(req, res) {
     await writeAuthAudit(req, {
       userId: req.user.id,
       action: 'user.invite_sent',
-      details: { invited_user_id: newUserId, email, role }
+      details: { invited_user_id: newUserId, email, role, ...(inviteLabId ? { lab_id: inviteLabId } : {}) }
     });
 
     res.status(201).json({
@@ -980,7 +1003,7 @@ async function addUser(req, res) {
           });
           return res.status(200).json({
             success: true,
-            message: 'Existing account may now create a team (same as approving an access request).',
+            message: 'Existing account may now create a lab (same as approving an access request).',
             status: 'existing',
           });
         }

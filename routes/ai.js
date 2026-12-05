@@ -29,7 +29,11 @@ import {
   userCanUseTeam,
   listTeamQuotaRows,
   getTeamAiUsage,
+  getLabAiSettings,
+  updateLabAiSettings,
+  getLabAiUsage,
 } from '../lib/ai/keys.js';
+import { isLabAdmin, isOnLab } from '../lib/labs.js';
 import {
   listConversations,
   getConversation,
@@ -156,6 +160,51 @@ router.patch('/settings/team/:teamId', authenticate, async (req, res) => {
     res.json(settings);
   } catch (err) {
     console.error('ai team settings patch:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Lab AI settings (ADR-036 §5): lab Admins edit the key; a Super admin may set the quota only.
+router.get('/settings/lab/:labId', authenticate, async (req, res) => {
+  try {
+    const { labId } = req.params;
+    if (!isSuperAdmin(req.user.role) && !(await isOnLab(req.user, labId))) {
+      return res.status(403).json({ error: 'Unauthorized' });
+    }
+    const full = await getLabAiSettings(labId);
+    if (!full) return res.status(404).json({ error: 'Lab not found' });
+    res.json({ ...publicTeamSettings(full), usage: await getLabAiUsage(labId) });
+  } catch (err) {
+    console.error('ai lab settings:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.patch('/settings/lab/:labId', authenticate, async (req, res) => {
+  try {
+    const { labId } = req.params;
+    const isSuper = isSuperAdmin(req.user.role);
+    if (!isSuper && !(await isLabAdmin(req.user, labId))) {
+      return res.status(403).json({ error: 'Lab Admin required' });
+    }
+    const patch = { ...(req.body || {}) };
+    if (isSuper) {
+      // Super admin sets the platform-credit quota, never a lab's own key.
+      delete patch.anthropic_api_key;
+      delete patch.clear_anthropic_api_key;
+      delete patch.enabled;
+    }
+    const settings = await updateLabAiSettings(labId, patch, { userId: req.user.id, isSuper });
+    writeAuditLogSafe(req, {
+      userId: req.user.id,
+      action: 'lab.ai_settings.update',
+      resourceType: 'lab',
+      resourceId: labId,
+      details: { has_key: settings.has_key, monthly_token_quota: settings.monthly_token_quota },
+    });
+    res.json(settings);
+  } catch (err) {
+    console.error('ai lab settings patch:', err);
     res.status(500).json({ error: err.message });
   }
 });
