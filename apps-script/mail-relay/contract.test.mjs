@@ -90,7 +90,7 @@ test('the health answer of GET /exec (what a POST turned into a GET reaches) is 
  * A local stand-in for script.google.com: POST …/exec runs doPost and answers 302 to an echo URL,
  * GET on the echo URL returns doPost's JSON, as Apps Script does.
  */
-async function appsScriptServer(relay) {
+async function appsScriptServer(relay, echoOrigin = '') {
   const http = await import('node:http');
   const outputs = new Map();
   const seen = [];
@@ -106,7 +106,7 @@ async function appsScriptServer(relay) {
       const out = relay.ctx.doPost({ postData: { contents: data } }).t;
       const key = `/echo?k=${outputs.size}`;
       outputs.set(key, out);
-      res.writeHead(302, { location: key }).end();
+      res.writeHead(302, { location: echoOrigin + key }).end();
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -122,6 +122,33 @@ test('through a real 302 like Apps Script: POST /exec, then GET of the echo URL,
   try {
     assert.deepEqual(await sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { messageId: null, via: 'relay' });
     assert.deepEqual(srv.seen, ['POST', 'GET']);
+    assert.equal(relay.sent.length, 1);
+  } finally { await srv.close(); }
+});
+
+test('a refusal through a real 302 keeps its status and never says the message may still arrive', async () => {
+  const relay = setup();
+  globalThis.fetch = realFetch;
+  const srv = await appsScriptServer(relay);
+  process.env.W4H_MAIL_RELAY_URL = srv.url;
+  try {
+    await assert.rejects(sendMail({ to: 'someone@gmail.com', subject: 's', text: 't' }), {
+      code: 'W4H_RELAY', status: 403, message: /^W4H mail relay: Recipient gmail\.com is not on the W4H relay.s allowed list$/,
+    });
+    assert.deepEqual(srv.seen, ['POST', 'GET']);
+  } finally { await srv.close(); }
+});
+
+test('a refused connection after the 302 (the script has run) says the message may still arrive', async () => {
+  const http = await import('node:http');
+  const relay = setup();
+  globalThis.fetch = realFetch;
+  const dead = http.createServer(); await new Promise((r) => dead.listen(0, '127.0.0.1', r));
+  const deadOrigin = `http://127.0.0.1:${dead.address().port}`; await new Promise((r) => dead.close(r));
+  const srv = await appsScriptServer(relay, deadOrigin);
+  process.env.W4H_MAIL_RELAY_URL = srv.url;
+  try {
+    await assert.rejects(sendMail({ to: 'pi@usc.edu', subject: 's', text: 't' }), { code: 'W4H_RELAY', mayHaveSent: true, message: /ECONNREFUSED.*may still arrive/ });
     assert.equal(relay.sent.length, 1);
   } finally { await srv.close(); }
 });

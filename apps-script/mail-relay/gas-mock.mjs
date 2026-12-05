@@ -5,8 +5,7 @@ import crypto from 'node:crypto';
 
 class Range { constructor(sh, r, c, nr, nc) { Object.assign(this, { sh, r, c, nr, nc }); }
   getValues() { const out = []; for (let i = 0; i < this.nr; i++) { const row = this.sh.rows[this.r - 1 + i] || []; out.push(Array.from({ length: this.nc }, (_, j) => row[this.c - 1 + j] ?? '')); } return out; }
-  setValue(v) { this.sh.rows[this.r - 1][this.c - 1] = v; }
-  setValues(vs) { vs.forEach((v, i) => { const row = (this.sh.rows[this.r - 1 + i] ||= []); v.forEach((x, j) => { row[this.c - 1 + j] = x; }); }); } }
+  setValue(v) { this.sh.rows[this.r - 1][this.c - 1] = v; } }
 class Sheet { constructor() { this.rows = []; this.failWrites = false; } getLastRow() { return this.rows.length; }
   appendRow(r) { if (this.failWrites) throw new Error('Sheets write failed'); this.rows.push([...r]); }
   getRange(r, c, nr = 1, nc = 1) { return new Range(this, r, c, nr, nc); } setFrozenRows() {} }

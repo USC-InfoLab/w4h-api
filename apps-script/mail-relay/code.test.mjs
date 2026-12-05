@@ -27,7 +27,6 @@ ok(post({ ...base }).status === 401 && exec(errors).tester_id === '' && exec(err
 const nLogs = logs.length;
 ok(post({ ...base, token: tokA.slice(0, -1) + 'x' }).status === 401, 'wrong secret');
 ok(JSON.stringify(exec(errors)) === JSON.stringify({ tester_id: idA, outcome: 'unauthorized', recipients: 0, domains: '', attachments: 0, status: 401, error: 'Invalid or revoked relay token' }) && sheets.Log.rows.at(-1)[1] === idA && logs.length === nLogs, 'refused token: Executions error line and Log row name the tester id the token names, never its secret');
-ok(!errors.at(-1).includes(tokA.split('_')[2].slice(0, -1)), 'the token secret is never logged');
 ok(post({ ...base, token: tokA, to: 'x@ucla.edu' }).status === 403, 'other domain blocked');
 ok(exec(errors).tester_id === idA && exec(errors).status === 403 && /ucla\.edu/.test(exec(errors).error), 'refusal: Executions error line names the tester and the reason');
 ok(post({ ...base, token: tokA, to: 'x@usc.edu.evil.com' }).status === 403, 'look-alike domain blocked');
@@ -35,6 +34,7 @@ ok(post({ ...base, token: tokA, to: 'lab@med.usc.edu' }).ok, 'subdomain allowed'
 // per-tester extra + global address
 const rowA = sheets.Testers.rows.find((r) => tokA.includes(r[0])); rowA[5] = 'collab@ucla.edu, @stanford.edu';
 ok(post({ ...base, token: tokA, to: 'collab@ucla.edu' }).ok, 'per-tester extra address');
+ok(post({ ...base, token: tokA, to: 'other@ucla.edu' }).status === 403, 'an address entry allows that address only, not its domain');
 ok(post({ ...base, token: tokA, to: 'prof@stanford.edu' }).ok, 'per-tester extra domain');
 ok(post({ ...base, token: tokB, to: 'collab@ucla.edu' }).status === 403, 'extras do not leak to other testers');
 sheets.Allowed.appendRow(['team@w4h.example', 'usage logs']);
@@ -47,13 +47,15 @@ ok(att.ok && sent.at(-1).o.attachments[0].name === 'w4h-usage.csv' && sent.at(-1
 const rowB = sheets.Testers.rows.find((r) => tokB.includes(r[0])); rowB[3] = 4;
 const today = new Date().toISOString().slice(0, 10);
 const key = (row) => `usage:${today}:${row[0]}`; // live key format
-ok(Number(props.get(key(rowB))) >= 1, 'usage counted per tester per UTC day');
+ok(Number(props.get(key(rowB))) === 2, 'usage counted per tester per UTC day');
 const usedB = Number(props.get(key(rowB)));
 for (let i = usedB; i < 4; i++) post({ ...base, token: tokB });
 ok(post({ ...base, token: tokB }).status === 429, 'per-tester daily limit');
 ok(post({ ...base, token: tokA }).ok, 'other tester unaffected');
 // Log row of a send: counts and distinct domains, never addresses
+const countA = Number(props.get(key(rowA)));
 post({ ...base, token: tokA, to: ['a@usc.edu', 'b@med.usc.edu', 'c@usc.edu'], attachments: [{ filename: 'a.txt', content_base64: '' }] });
+ok(Number(props.get(key(rowA))) === countA + 3, 'the daily count adds one per recipient');
 ok(JSON.stringify(sheets.Log.rows.at(-1).slice(1)) === JSON.stringify([rowA[0], 'sent', 3, 'usc.edu med.usc.edu', 1]), 'sent row: tester, outcome, recipient count, domains, attachment count');
 // failures: one Log row with the matching outcome; a problem after the send never turns the answer into an error
 const logged = () => sheets.Log.rows.at(-1)[2];
@@ -113,6 +115,7 @@ ok(!logText.includes('654321') && !logText.includes('sign-in') && !logText.inclu
     [{ ...base }, 401, 'unauthorized', /Invalid or revoked relay token/],
     [{ ...base, token: tok, to: 'x@ucla.edu' }, 403, 'rejected_403', /ucla\.edu.*allowed list/],
     [{ ...base, token: tok, to: 'x@evilusc.edu' }, 403, 'rejected_403', /evilusc\.edu.*allowed list/],
+    [{ ...base, token: tok, to: 'evil@gmail.com,x.usc.edu' }, 400, 'rejected_400', /^Invalid recipient address$/],
     [{ ...base, token: tok, subject: '' }, 400, 'rejected_400', /subject is required/],
     [{ ...base, token: tok, attachments: files(8 * 1024 * 1024 + 1) }, 413, 'rejected_413', /too large/],
     [{ ...base, token: tok, to: ['a@usc.edu', 'b@usc.edu'] }, 429, 'rate_limited', /Daily email limit reached/],
