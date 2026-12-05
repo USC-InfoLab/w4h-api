@@ -74,7 +74,7 @@ ok(exec(errors).outcome === 'sent' && exec(errors).tester_id === idA && exec(err
 state.propsThrow = true; sheets.Log.failWrites = true; r = post({ ...base, token: tokA }); state.propsThrow = false; sheets.Log.failWrites = false;
 ok(r.ok && r.warning === 'the relay could not add this message to the daily count (Properties write failed); the relay could not write its Log row (Sheets write failed)', 'count and Log both fail: sent, both warnings joined');
 state.releaseThrows = true; r = post({ ...base, token: tokA }); state.releaseThrows = false;
-ok(r.ok === true && logged() === 'sent', 'a lock release that throws after a send still answers sent');
+ok(r.ok === true && logged() === 'sent' && errors.at(-1) === 'W4H relay: could not release the script lock (Lock release failed)', 'a lock release that throws after a send still answers sent, and Executions says so');
 // quotas, send error, internal error, bad JSON
 state.quota = 0; r = post({ ...base, token: tokA }); state.quota = 50;
 ok(r.status === 429 && /Gmail quota/.test(r.error) && logged() === 'gmail_quota', 'gmail_quota');
