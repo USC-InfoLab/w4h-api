@@ -844,6 +844,31 @@ CREATE TABLE IF NOT EXISTS w4h.ai_conversations (
 CREATE INDEX IF NOT EXISTS idx_ai_conversations_user
   ON w4h.ai_conversations (user_id, pinned DESC, updated_at DESC);
 
+ALTER TABLE w4h.ai_conversations ADD COLUMN IF NOT EXISTS draft_files jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+-- Team-private contribution drafts (ADR-037): any catalog kind.
+-- Files in Postgres, never auto-catalogued, never execute run.sh.
+CREATE TABLE IF NOT EXISTS w4h.team_modules (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  team_id uuid NOT NULL REFERENCES w4h.teams(id) ON DELETE CASCADE,
+  slug text NOT NULL,
+  title text NOT NULL,
+  summary text NOT NULL DEFAULT '',
+  kind text NOT NULL DEFAULT 'sql' CHECK (kind IN ('notebook', 'cli', 'script', 'postgres_extension', 'dataset', 'sql', 'ingest')),
+  status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'ready', 'submitted')),
+  files jsonb NOT NULL DEFAULT '{}'::jsonb,
+  source_conversation_id uuid REFERENCES w4h.ai_conversations(id) ON DELETE SET NULL,
+  created_by integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  updated_by integer REFERENCES w4h.users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (team_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_team_modules_team ON w4h.team_modules (team_id, updated_at DESC);
+ALTER TABLE w4h.team_modules DROP CONSTRAINT IF EXISTS team_modules_kind_check;
+ALTER TABLE w4h.team_modules ADD CONSTRAINT team_modules_kind_check
+  CHECK (kind IN ('notebook', 'cli', 'script', 'postgres_extension', 'dataset', 'sql', 'ingest'));
+
 CREATE TABLE IF NOT EXISTS w4h.ai_messages (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   conversation_id uuid NOT NULL REFERENCES w4h.ai_conversations(id) ON DELETE CASCADE,

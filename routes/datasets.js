@@ -10,10 +10,12 @@ import {
 import { query } from '../db.js';
 import { resolveDatasetProjectLinkColumn } from '../lib/utils/datasetProjectLinkColumn.js';
 import { describeViz, runViz } from '../lib/viz-queries.js';
-import { hiddenSignals } from '../lib/signal-provenance.js';
+import { hiddenSignals, provenanceFor, provenanceView } from '../lib/signal-provenance.js';
 import { canReadProject, resolveProjectId } from '../lib/project-access.js';
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
 import { importCsvBatch, assertCanIngestDataset } from '../lib/ingest-csv.js';
+import { clearDatasetImportedData } from '../lib/clear-dataset-data.js';
+import { attachTableRowCounts } from '../lib/table-preview.js';
 import { refreshDatasetSummaryData } from '../lib/dataset-summary-refresh.js';
 import { listDatasetSignals, runSqlContribution, assertCanViewDataset } from '../lib/sql-contribution-engine.js';
 import { getCohortAnalyticsSetup, runCohortComparison } from '../lib/cohort-analytics.js';
@@ -37,6 +39,7 @@ router.post('/:id/shares', authenticateJwtOrApiKey, requireTeamAdmin, createData
 router.delete('/:id', authenticateJwtOrApiKey, requireTeamAdmin, deleteDataset);
 router.patch('/:id', authenticateJwtOrApiKey, requireTeamAdmin, updateDataset);
 router.post('/:id/import/csv-batch', authenticateJwtOrApiKey, importCsvBatchHandler);
+router.post('/:id/clear-data', authenticateJwtOrApiKey, clearDatasetDataHandler);
 router.post('/:id/summary/refresh', authenticateJwtOrApiKey, refreshDatasetSummary);
 router.post('/:id/contributions/:slug/sql', authenticateJwtOrApiKey, runDatasetSqlContribution);
 router.get('/:id/dependents', authenticateJwtOrApiKey, getDatasetDependents);
@@ -1115,7 +1118,15 @@ async function getDataset(req, res) {
           [id]
         );
         const hidden = await hiddenSignals(id, await signalViewer(req));
-        tables = tablesRes.rows.filter((t) => !hidden.has(t.name));
+        const counted = await attachTableRowCounts(
+          tablesRes.rows.filter((t) => !hidden.has(t.name)),
+          id
+        );
+        const registry = await provenanceFor(id);
+        tables = counted.map((t) => ({
+          ...t,
+          provenance: provenanceView(registry.get(t.name)),
+        }));
       } catch {
         tables = [];
       }
@@ -1622,6 +1633,38 @@ async function refreshDatasetSummary(req, res) {
   } catch (error) {
     console.error('refreshDatasetSummary error:', error);
     return res.status(500).json({ error: error.message || 'Failed to refresh dataset summary' });
+  }
+}
+
+/** POST /datasets/:id/clear-data — drop imported tables; keep catalog (ADR-010). */
+async function clearDatasetDataHandler(req, res) {
+  try {
+    const datasetId = String(req.params.id || '').trim();
+    const result = await clearDatasetImportedData(req.user, datasetId, {
+      confirmName: req.body?.confirm_name,
+      confirm: req.body?.confirm === true,
+    });
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error || 'Clear failed' });
+    }
+    writeAuditLogSafe(req, {
+      action: 'dataset.clear_data',
+      resourceType: 'dataset',
+      resourceId: datasetId,
+      details: {
+        dropped_schemas: result.dropped_schemas,
+        tables_removed: result.tables_removed,
+      },
+    });
+    return res.json({
+      ok: true,
+      dataset_id: result.dataset_id,
+      dropped_schemas: result.dropped_schemas,
+      tables_removed: result.tables_removed,
+    });
+  } catch (error) {
+    console.error('clearDatasetData error:', error);
+    return res.status(500).json({ error: error.message || 'Failed to clear dataset' });
   }
 }
 

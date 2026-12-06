@@ -4,14 +4,14 @@ import { isSuperAdmin } from '../lib/utils/user.js';
 import { recordUsageEventSafe } from '../lib/utils/usage.js';
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
 import { redactPhi, reviewPhi, scanPhiText } from '../lib/ai/phi.js';
-import { createClaudeMessage, streamClaudeMessage } from '../lib/ai/claude.js';
+import { createClaudeMessage, streamClaudeMessage, isAllowedChatModel, resolveChatEffort } from '../lib/ai/claude.js';
 import {
   DEV_BILLING_SOURCE,
   createClaudeCodeDevMessage,
   streamClaudeCodeDevMessage,
 } from '../lib/ai/claude-code-dev.js';
 import { estimateTokens, stripSuggestions } from '../lib/ai/reply.js';
-import { readAttachments, withAttachments } from '../lib/ai/attachments.js';
+import { readAttachments, readDumpProfiles, withAttachments, withDumpProfiles } from '../lib/ai/attachments.js';
 import { publicChatError } from '../lib/ai/errors.js';
 import { buildSystemPrompt } from '../lib/ai/prompt.js';
 import { agentEnabled, runAgent } from '../lib/ai/agent.js';
@@ -42,6 +42,7 @@ import {
   deleteConversation,
   appendTurn,
 } from '../lib/ai/conversations.js';
+import { zipConversationDraft } from '../lib/ai/module-draft.js';
 
 const router = express.Router();
 
@@ -229,6 +230,20 @@ router.post('/conversations', authenticate, async (req, res) => {
   }
 });
 
+router.get('/conversations/:id/draft.zip', authenticate, async (req, res) => {
+  try {
+    const zip = await zipConversationDraft(req.user.id, req.params.id);
+    if (zip == null) return res.status(404).json({ error: 'Not found' });
+    if (!zip.length) return res.status(404).json({ error: 'No prototype files in this chat.' });
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="w4h-prototype-module.zip"');
+    res.send(zip);
+  } catch (err) {
+    console.error('ai conversation draft zip:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.get('/conversations/:id', authenticate, async (req, res) => {
   try {
     const conv = await getConversation(req.user.id, req.params.id);
@@ -282,8 +297,11 @@ router.post('/chat', authenticate, async (req, res) => {
 
   const attached = readAttachments(req.body?.attachments);
   if (attached.error) return res.status(400).json({ error: attached.error, code: 'ATTACHMENT_REJECTED' });
+  const dumps = readDumpProfiles(req.body?.dump_profiles);
+  if (dumps.error) return res.status(400).json({ error: dumps.error, code: 'ATTACHMENT_REJECTED' });
   const { files } = attached;
-  if (files.length && messages[messages.length - 1].role !== 'user') {
+  const dumpProfiles = dumps.profiles;
+  if ((files.length || dumpProfiles.length) && messages[messages.length - 1].role !== 'user') {
     return res.status(400).json({ error: 'Attachments need a question.' });
   }
 
@@ -305,7 +323,10 @@ router.post('/chat', authenticate, async (req, res) => {
 
   // Always on: no setting or role skips this (ADR-014). Matched text goes back to its author
   // only; usage and audit records hold reason names, never the text.
-  const phi = reviewPhi(messages, files);
+  const phi = reviewPhi(messages, [
+    ...files,
+    ...dumpProfiles.map((p) => ({ name: p.name, text: JSON.stringify(p) })),
+  ]);
   const reasonsOf = (found) => [...new Set(found.map((f) => f.reason))];
   if (phi.clear.length) {
     recordUsageEventSafe({
@@ -364,10 +385,21 @@ router.post('/chat', authenticate, async (req, res) => {
   const createMessage = useClaudeCodeDev ? createClaudeCodeDevMessage : createClaudeMessage;
   const streamMessage = useClaudeCodeDev ? streamClaudeCodeDevMessage : streamClaudeMessage;
 
-  const modelMessages = withAttachments(messages, files);
+  const requestedModel = String(req.body?.model || '').trim();
+  if (requestedModel && !(await isAllowedChatModel(requestedModel, auth.apiKey, auth.model))) {
+    return res.status(400).json({ error: 'That model is not available.' });
+  }
+  const model = requestedModel || auth.model;
+  const effort = resolveChatEffort(req.body?.effort);
+  if (effort === false) {
+    return res.status(400).json({ error: 'That effort level is not available.' });
+  }
+
+  const modelMessages = withDumpProfiles(withAttachments(messages, files), dumpProfiles);
   const claudeArgs = {
     apiKey: auth.apiKey,
-    model: auth.model,
+    model,
+    effort: effort || undefined,
     system,
     messages: modelMessages,
     maxTokens: 4096,
@@ -388,6 +420,7 @@ router.post('/chat', authenticate, async (req, res) => {
       billing_source: auth.billingSource,
       key_scope: auth.keyScope,
       model: reply.model,
+      effort: effort || null,
       input_tokens: reply.usage.input_tokens,
       output_tokens: reply.usage.output_tokens,
       conversation_id: conv?.id,
@@ -411,8 +444,10 @@ router.post('/chat', authenticate, async (req, res) => {
   };
 
   // Agent mode (ADR-034): tools run as this user, inside the project they are looking at.
-  // Not on the dev Claude Code path (no tool support there) and not in the Platform Admin shell.
-  if (agentEnabled() && !useClaudeCodeDev && ctx.shell === 'app') {
+  // Ask mode (body.agent === false) is Q&A only — no tools. Not on the dev Claude Code path
+  // (no tool support there) and not in the Platform Admin shell.
+  const wantAgent = req.body?.agent !== false;
+  if (agentEnabled() && wantAgent && !useClaudeCodeDev && ctx.shell === 'app') {
     let projectId = null;
     if (ctx.projectId) {
       const pid = await resolveProjectId(ctx.projectId).catch(() => null);
@@ -422,9 +457,11 @@ router.post('/chat', authenticate, async (req, res) => {
       user: req.user,
       projectId,
       datasetId: projectId ? ctx.datasetId : null,
+      conversationId: req.body?.conversation_id || null,
+      teamId: ctx.teamId || null,
       req,
       generatedBy: 'ai',
-      model: auth.model,
+      model,
     };
     const agentExtra = (reply) => ({
       agent: true,
@@ -432,7 +469,7 @@ router.post('/chat', authenticate, async (req, res) => {
       tools: [...new Set(reply.steps.map((s) => s.name))],
       project_id: projectId ? String(projectId) : null,
     });
-    const agentArgs = { apiKey: auth.apiKey, model: auth.model, system, messages: modelMessages, ctx: agentCtx };
+    const agentArgs = { apiKey: auth.apiKey, model, effort: effort || undefined, system, messages: modelMessages, ctx: agentCtx };
 
     if (!ctx.stream) {
       try {
@@ -467,22 +504,27 @@ router.post('/chat', authenticate, async (req, res) => {
     };
     const doneSteps = [];
     try {
+      let streamedText = false;
       const reply = await runAgent({
         ...agentArgs,
         signal: abortController.signal,
+        onDelta: (text) => {
+          streamedText = true;
+          send({ type: 'delta', text });
+        },
+        onThinking: (text) => send({ type: 'thinking', text }),
         onEvent: (e) => {
           if (e.type === 'tool_end') doneSteps.push(e);
           send(e);
         },
       });
-      // Steps stream as they happen; the final answer arrives in one piece (ADR-034, open item).
-      if (reply.text) send({ type: 'delta', text: reply.text });
+      if (reply.text && !streamedText) send({ type: 'delta', text: reply.text });
       const conv = await persistAndRecord(reply, agentExtra(reply));
       send({ type: 'done', conversation: conv, model: reply.model, usage: reply.usage, steps: reply.steps });
     } catch (err) {
       if (abortController.signal.aborted) {
         const usage = { input_tokens: estimateTokens(system), output_tokens: 0 };
-        recordTurn({ model: auth.model, usage }, null, {
+        recordTurn({ model, usage }, null, {
           stopped: true, usage_estimated: true, agent: true, steps: doneSteps.length,
         });
       } else {
@@ -547,7 +589,7 @@ router.post('/chat', authenticate, async (req, res) => {
     try {
       if (text) conv = await saveTurn(`${text}\n\n_Stopped._`);
     } finally {
-      recordTurn({ model: auth.model, usage }, conv, { stopped: true, usage_estimated: true });
+      recordTurn({ model, usage }, conv, { stopped: true, usage_estimated: true });
     }
   };
 
@@ -559,6 +601,7 @@ router.post('/chat', authenticate, async (req, res) => {
         partial += text;
         send({ type: 'delta', text });
       },
+      onThinking: (text) => send({ type: 'thinking', text }),
       onUsage: (usage) => { partialInputTokens = usage.input_tokens; },
       signal: abortController.signal,
     });
