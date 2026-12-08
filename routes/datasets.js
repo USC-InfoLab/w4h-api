@@ -12,7 +12,7 @@ import { resolveDatasetProjectLinkColumn } from '../lib/utils/datasetProjectLink
 import { describeViz, runViz } from '../lib/viz-queries.js';
 import { hiddenSignals, provenanceFor, provenanceView } from '../lib/signal-provenance.js';
 import { canReadProject, resolveProjectId } from '../lib/project-access.js';
-import { writeAuditLogSafe } from '../lib/utils/audit.js';
+import { writeAuditLog, writeAuditLogSafe } from '../lib/utils/audit.js';
 import { importCsvBatch, assertCanIngestDataset } from '../lib/ingest-csv.js';
 import { clearDatasetImportedData } from '../lib/clear-dataset-data.js';
 import { attachTableRowCounts } from '../lib/table-preview.js';
@@ -20,6 +20,7 @@ import { refreshDatasetSummaryData } from '../lib/dataset-summary-refresh.js';
 import { listDatasetSignals, runSqlContribution, assertCanViewDataset } from '../lib/sql-contribution-engine.js';
 import { getCohortAnalyticsSetup, runCohortComparison } from '../lib/cohort-analytics.js';
 import { attachMetadataSummaries } from '../lib/dataset-metadata-summary.js';
+import { isLabAdmin, isOnLab } from '../lib/labs.js';
 
 router.get('/projects', authenticateJwtOrApiKey, listProjects);
 // Legacy projects-admin CRUD is platform-wide — Super admin only
@@ -189,7 +190,7 @@ const CATALOG_SELECT = `
          ), '') AS project_names,
          COALESCE((
            SELECT json_agg(
-             json_build_object('id', p.id::text, 'name', p.name)
+             json_build_object('id', p.id::text, 'name', p.name, 'status', p.status)
              ORDER BY p.name
            )
            FROM w4h.project_datasets pd
@@ -243,7 +244,23 @@ async function listDatasetsCatalog(req, res) {
       return res.status(403).json({ error: 'Super admin does not browse team dataset catalogs' });
     }
 
-    const teamIds = await getTeamIdsForUser(req.user.id);
+    let teamIds = await getTeamIdsForUser(req.user.id);
+
+    // ?lab_id= scopes the catalog to one lab (the lab selected in the app header): its
+    // datasets, what is shared with it, and other labs' discoverable listings.
+    const labId = String(req.query?.lab_id || '').trim();
+    let labTeamIds = null;
+    if (labId) {
+      if (!(await isOnLab(req.user, labId))) {
+        return res.status(403).json({ error: 'Not a member of this lab' });
+      }
+      const labTeams = await query(`SELECT id::text AS id FROM w4h.teams WHERE lab_id = $1::uuid`, [labId]);
+      labTeamIds = labTeams.rows.map((r) => r.id);
+      // A lab Admin sees every team of the lab; anyone else, the lab teams they are on.
+      teamIds = (await isLabAdmin(req.user, labId))
+        ? labTeamIds
+        : teamIds.filter((id) => labTeamIds.includes(id));
+    }
     if (!teamIds.length) return res.json([]);
 
     const ownedParams = [teamIds];
@@ -261,7 +278,7 @@ async function listDatasetsCatalog(req, res) {
              ), '') AS project_names,
              COALESCE((
                SELECT json_agg(
-                 json_build_object('id', p.id::text, 'name', p.name)
+                 json_build_object('id', p.id::text, 'name', p.name, 'status', p.status)
                  ORDER BY p.name
                )
                FROM w4h.project_datasets pd
@@ -293,7 +310,7 @@ async function listDatasetsCatalog(req, res) {
              ), '') AS project_names,
              COALESCE((
                SELECT json_agg(
-                 json_build_object('id', p.id::text, 'name', p.name)
+                 json_build_object('id', p.id::text, 'name', p.name, 'status', p.status)
                  ORDER BY p.name
                )
                FROM w4h.project_datasets pd
@@ -350,8 +367,22 @@ async function listDatasetsCatalog(req, res) {
       if (!byId.has(row.id)) byId.set(row.id, row);
     }
     for (const row of listed.rows) {
+      // Lab-scoped: the lab's own teams are never "other labs", even ones this person is not on.
+      if (labTeamIds && labTeamIds.includes(String(row.team_id))) continue;
       if (!byId.has(row.id)) byId.set(row.id, row);
     }
+
+    // can_manage: same rule as rename / archive / delete (actorCanManageCatalogOnTeam), so the
+    // list offers Manage only where those calls would succeed.
+    const manageByTeam = new Map();
+    for (const teamId of new Set(owned.rows.map((r) => String(r.team_id || '')).filter(Boolean))) {
+      manageByTeam.set(teamId, await actorCanManageCatalogOnTeam(req.user, teamId));
+    }
+    for (const row of byId.values()) {
+      row.can_manage = row.source_kind === 'local' && !row.read_only
+        && manageByTeam.get(String(row.team_id || '')) === true;
+    }
+
     const merged = [...byId.values()].sort((a, b) =>
       String(a.name || a.id).localeCompare(String(b.name || b.id), undefined, { sensitivity: 'base' })
     );
@@ -445,7 +476,7 @@ async function deleteDataset(req, res) {
   try {
     const datasetId = String(req.params.id || '').trim();
     const existing = await query(
-      `SELECT id, team_id, COALESCE(read_only, false) AS read_only
+      `SELECT id, name, team_id, COALESCE(read_only, false) AS read_only
        FROM w4h.datasets WHERE id = $1`,
       [datasetId]
     );
@@ -454,6 +485,7 @@ async function deleteDataset(req, res) {
     }
 
     const currentTeamId = existing.rows[0].team_id;
+    const datasetName = existing.rows[0].name || null;
     const isReadOnly = Boolean(existing.rows[0].read_only);
     if (currentTeamId && !(await canAccessTeam(req.user, currentTeamId))) {
       return res.status(403).json({ error: 'Unauthorized' });
@@ -472,19 +504,60 @@ async function deleteDataset(req, res) {
       `SELECT COUNT(*)::int AS n FROM w4h.tables WHERE dataset_id = $1`,
       [datasetId]
     );
-    if ((tableCountRes.rows[0]?.n || 0) > 0) {
-      return res.status(409).json({ error: 'Only empty datasets can be deleted completely' });
+    const tableCount = tableCountRes.rows[0]?.n || 0;
+    if (tableCount > 0) {
+      // Deleting a dataset that still has tables drops them first (same as Start over),
+      // only when asked explicitly with the typed name. Works on archived datasets too.
+      if (req.body?.delete_data !== true) {
+        return res.status(409).json({
+          error: `This dataset has ${tableCount} ${tableCount === 1 ? 'table' : 'tables'}. ` +
+            'Send delete_data: true with confirm_name to delete them with the dataset.',
+          table_count: tableCount,
+        });
+      }
+      const cleared = await clearDatasetImportedData(req.user, datasetId, {
+        confirmName: req.body?.confirm_name,
+        confirm: true,
+        allowArchived: true,
+      });
+      if (!cleared.ok) {
+        return res.status(cleared.status || 400).json({ error: cleared.error || 'Could not delete the tables' });
+      }
+      await writeAuditLog(req, {
+        action: 'dataset.clear_data',
+        resourceType: 'dataset',
+        resourceId: datasetId,
+        details: {
+          dropped_schemas: cleared.dropped_schemas,
+          tables_removed: cleared.tables_removed,
+          reason: 'dataset.delete',
+        },
+      }).catch((err) => console.warn('Audit log write failed:', err.message));
     }
+
+    // The audit entry outlives the catalog row: record what IRB access reports need to keep
+    // naming this dataset and to find it from every project it was linked to.
+    const linkedRes = await query(
+      `SELECT project_id::text AS id FROM w4h.project_datasets WHERE dataset_id = $1`,
+      [datasetId]
+    );
+    const projectIds = linkedRes.rows.map((r) => r.id);
 
     await query(`DELETE FROM w4h.dataset_shares WHERE dataset_id = $1`, [datasetId]);
     await query(`DELETE FROM w4h.project_datasets WHERE dataset_id = $1`, [datasetId]);
     await query(`DELETE FROM w4h.datasets WHERE id = $1`, [datasetId]);
-    writeAuditLogSafe(req, {
+    // Awaited, not fire-and-forget: the row is gone, so this entry is the only record of its name.
+    await writeAuditLog(req, {
       action: 'dataset.delete',
       resourceType: 'dataset',
       resourceId: datasetId,
-      details: { deleted: true },
-    });
+      details: {
+        deleted: true,
+        name: datasetName,
+        team_id: String(currentTeamId),
+        project_ids: projectIds,
+      },
+    }).catch((err) => console.warn('Audit log write failed:', err.message));
 
     res.json({ ok: true, deleted: true, dataset_id: datasetId });
   } catch (error) {

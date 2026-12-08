@@ -641,6 +641,28 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_user_id     ON w4h.audit_log(user_id);
 CREATE INDEX IF NOT EXISTS idx_audit_log_action      ON w4h.audit_log(action);
 CREATE INDEX IF NOT EXISTS idx_audit_log_resource    ON w4h.audit_log(resource_type, resource_id);
 
+-- Append-only, enforced by the database rather than by convention (ADR-010): any UPDATE,
+-- DELETE or TRUNCATE fails, whoever runs it. Users are discontinued, never deleted, so the
+-- user_id ON DELETE SET NULL above never has to rewrite an entry; a user with audit history
+-- cannot be hard-deleted. Dropping the whole database (seed-docs resets w4h-sample) still works.
+CREATE OR REPLACE FUNCTION w4h.audit_log_append_only() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'w4h.audit_log is append-only: % is not allowed (ADR-010)', TG_OP
+    USING ERRCODE = 'insufficient_privilege';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS audit_log_no_update_delete ON w4h.audit_log;
+CREATE TRIGGER audit_log_no_update_delete
+  BEFORE UPDATE OR DELETE ON w4h.audit_log
+  FOR EACH ROW EXECUTE FUNCTION w4h.audit_log_append_only();
+
+DROP TRIGGER IF EXISTS audit_log_no_truncate ON w4h.audit_log;
+CREATE TRIGGER audit_log_no_truncate
+  BEFORE TRUNCATE ON w4h.audit_log
+  FOR EACH STATEMENT EXECUTE FUNCTION w4h.audit_log_append_only();
+
 -- ---------------------------------------------------------------------------
 -- Usage Events — feature usage and efficiency metrics.
 -- ---------------------------------------------------------------------------

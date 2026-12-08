@@ -32,6 +32,7 @@ import accessRequests from './routes/access-requests.js';
 import { isConfigured } from './db.js';
 import { ensureSchema } from './lib/db-init.js';
 import { reapOrphanedRuns } from './lib/contribution-runner.js';
+import { startUploadSweeper } from './lib/contribution-uploads.js';
 import { attachApiKeyUsageLogger } from './lib/utils/usage.js';
 
 const BOOTED_AT = new Date();
@@ -68,6 +69,8 @@ app.on('uncaughtException', err => {
 app.listen(process.env.PORT, async () => {
   const releaseLabel = [pkg.releaseName, pkg.version].filter(Boolean).join(' ');
   console.log(`W4H API ${releaseLabel} running at: http://localhost:${process.env.PORT}`);
+  // Staged participant files expire even if nobody uploads again (closed tab, crash mid-run).
+  startUploadSweeper();
   if (isConfigured()) {
     try {
       await ensureSchema();

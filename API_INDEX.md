@@ -3,7 +3,7 @@
 Structural map of `w4h-api` for agents and humans. **Index only** — not API docs.
 
 - Regenerate: `npm run index:api`
-- Generated: 2026-12-06
+- Generated: 2026-12-07
 - Do not hand-edit the lists below; change code, then re-run the script.
 
 ## Orientation
@@ -54,9 +54,9 @@ Unmounted route modules: `routes/data.js`, `routes/subjects.js`
 - **`/ai`:** GET `/ai/status` · GET `/ai/settings/platform` · PATCH `/ai/settings/platform` · GET `/ai/settings/team/:teamId` · PATCH `/ai/settings/team/:teamId` · GET `/ai/settings/lab/:labId` · PATCH `/ai/settings/lab/:labId` · GET `/ai/conversations` · POST `/ai/conversations` · GET `/ai/conversations/:id/draft.zip` · GET `/ai/conversations/:id` · PATCH `/ai/conversations/:id` · DELETE `/ai/conversations/:id` · POST `/ai/chat`
 - **`/access-requests`:** POST `/access-requests/` · POST `/access-requests/verify` · GET `/access-requests/count` · GET `/access-requests/` · POST `/access-requests/:id/fulfill` · POST `/access-requests/:id/decline` · POST `/access-requests/:id/spam`
 
-## Lib (76)
+## Lib (77)
 
-- `lib/`: `access-requests.js`, `clear-dataset-data.js`, `clear-dataset-data.test.js`, `cohort-analytics.js`, `config.js`, `contribution-inputs.js`, `contribution-runner.js`, `contribution-runner.test.js`, `contribution-uploads.js`, `contributions-manifest.js`, `contributions-versions.js`, `contributions.js`, `dataset-metadata-summary.js`, `dataset-mets-summary.js`, `dataset-summary-refresh.js`, `dataset-wear-summary.js`, `db-init.js`, `derived-signals.js`, `docs-mermaid-render.js`, `env-path.js`, `github-client.js`, `ingest-csv.js`, `install.js`, `invitations.js`, `irb-access-report.js`, `irb-access-report.test.js`, `labs.js`, `mailer.js`, `mailer.test.js`, `migrations.js`, `project-access.js`, `project-analyses.js`, `redcap.js`, `reports.js`, `seed-docs-fixtures.js`, `signal-provenance.js`, `sql-contribution-engine.js`, `sql-ident.js`, `sql-ident.test.js`, `sql-scope.js`, `table-preview.js`, `team-modules.js`, `test-sessions.js`, `usage-export.js`, `usage-export.test.js`, `viz-display.js`, `viz-queries.js`
+- `lib/`: `access-requests.js`, `clear-dataset-data.js`, `clear-dataset-data.test.js`, `cohort-analytics.js`, `config.js`, `contribution-inputs.js`, `contribution-runner.js`, `contribution-runner.test.js`, `contribution-uploads.js`, `contribution-uploads.test.js`, `contributions-manifest.js`, `contributions-versions.js`, `contributions.js`, `dataset-metadata-summary.js`, `dataset-mets-summary.js`, `dataset-summary-refresh.js`, `dataset-wear-summary.js`, `db-init.js`, `derived-signals.js`, `docs-mermaid-render.js`, `env-path.js`, `github-client.js`, `ingest-csv.js`, `install.js`, `invitations.js`, `irb-access-report.js`, `irb-access-report.test.js`, `labs.js`, `mailer.js`, `mailer.test.js`, `migrations.js`, `project-access.js`, `project-analyses.js`, `redcap.js`, `reports.js`, `seed-docs-fixtures.js`, `signal-provenance.js`, `sql-contribution-engine.js`, `sql-ident.js`, `sql-ident.test.js`, `sql-scope.js`, `table-preview.js`, `team-modules.js`, `test-sessions.js`, `usage-export.js`, `usage-export.test.js`, `viz-display.js`, `viz-queries.js`
 - `lib/ai/`: `activpal-starter.js`, `agent.js`, `attachments.js`, `claude-code-dev.js`, `claude.js`, `contribution-starter.js`, `conversations.js`, `errors.js`, `keys.js`, `module-draft.js`, `phi.js`, `prompt.js`, `reply.js`, `timeseries.js`, `tools.js`
 - `lib/middleware/`: `projectDbTokenAuth.js`
 - `lib/utils/`: `apiKeyCrypto.js`, `apiKeys.js`, `audit.js`, `datasetProjectLinkColumn.js`, `defs.js`, `docs.js`, `md-paths.js`, `md-render.js`, `page-html.js`, `password-validator.js`, `usage.js`, `usage.test.js`, `user.js`

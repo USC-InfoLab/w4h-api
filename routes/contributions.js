@@ -223,8 +223,19 @@ async function run(req, res) {
     const mode = req.body?.mode === 'full' ? 'full' : 'update';
     const slug = req.params.slug;
     const uploadId = req.body?.upload_id ? String(req.body.upload_id) : null;
-    const result = await startContributionRun({ slug, datasetId, user: req.user, mode, uploadId });
-    if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    let result;
+    try {
+      const options = req.body?.options ?? null;
+      result = await startContributionRun({ slug, datasetId, user: req.user, mode, uploadId, options });
+    } catch (e) {
+      removeOwnUpload(req, uploadId, 'start_failed');
+      throw e;
+    }
+    if (!result.ok) {
+      // The run never started: its staged participant files are not needed.
+      removeOwnUpload(req, uploadId, 'start_failed');
+      return res.status(result.status || 400).json({ error: result.error });
+    }
     if (result.runKind === 'sql') {
       const sql = result.sqlResult;
       writeAuditLogSafe(req, {
@@ -245,7 +256,15 @@ async function run(req, res) {
         action: mode === 'full' ? 'dataset.import.full_reimport' : 'dataset.import.update',
         resourceType: 'dataset',
         resourceId: datasetId,
-        details: { contribution_slug: slug, run_id: result.run.id, mode },
+        details: {
+          contribution_slug: slug,
+          run_id: result.run.id,
+          mode,
+          // Counts only (never file names): what was staged for this import.
+          ...(result.upload ? { upload_files: result.upload.files, upload_bytes: result.upload.bytes } : {}),
+          // Choices that were on (keys from contribution.yaml), e.g. full-resolution sensors.
+          ...(result.options?.length ? { options: result.options } : {}),
+        },
       });
     }
     res.status(202).json({ ...result.run, mode: result.runKind === 'import' ? mode : undefined });
@@ -314,9 +333,21 @@ const deleteUploadFileRoute = withUpload(async (req, res, upload) => {
 });
 
 const deleteUploadRoute = withUpload(async (req, res) => {
-  removeUpload(req.params.uploadId);
+  // The app cancels (closed/cleared) or discards a partial upload that failed.
+  const reason = ['upload_failed', 'start_failed'].includes(req.query.reason) ? req.query.reason : 'cancelled';
+  removeUpload(req.params.uploadId, { reason, req });
   res.json({ success: true });
 });
+
+/** Delete an upload only if it is this user's (an id in a request body proves nothing). */
+function removeOwnUpload(req, uploadId, reason) {
+  if (!uploadId) return;
+  try {
+    if (loadUpload(uploadId, req.user).ok) removeUpload(uploadId, { reason, req });
+  } catch (e) {
+    console.error('contribution upload cleanup:', e.message);
+  }
+}
 
 async function getRun(req, res) {
   try {

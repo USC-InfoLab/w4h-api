@@ -4,7 +4,8 @@ import { isSuperAdmin } from '../lib/utils/user.js';
 import { recordUsageEventSafe } from '../lib/utils/usage.js';
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
 import { redactPhi, reviewPhi, scanPhiText } from '../lib/ai/phi.js';
-import { createClaudeMessage, streamClaudeMessage, isAllowedChatModel, resolveChatEffort } from '../lib/ai/claude.js';
+import { createClaudeMessage, streamClaudeMessage, isAllowedChatModel, listChatModels, resolveChatEffort } from '../lib/ai/claude.js';
+import { AUTO_MODEL, pickAutoModel } from '../lib/ai/auto-model.js';
 import {
   DEV_BILLING_SOURCE,
   createClaudeCodeDevMessage,
@@ -386,10 +387,23 @@ router.post('/chat', authenticate, async (req, res) => {
   const streamMessage = useClaudeCodeDev ? streamClaudeCodeDevMessage : streamClaudeMessage;
 
   const requestedModel = String(req.body?.model || '').trim();
-  if (requestedModel && !(await isAllowedChatModel(requestedModel, auth.apiKey, auth.model))) {
+  // Auto: the API picks a model for this question (lib/ai/auto-model.js); the reply says which.
+  let model = requestedModel || auth.model;
+  let autoOut = {};
+  if (requestedModel === AUTO_MODEL) {
+    const picked = pickAutoModel({
+      models: await listChatModels(auth.apiKey, auth.model),
+      defaultModel: auth.model,
+      agent: req.body?.agent !== false,
+      messages,
+      files: files.length,
+      profiles: dumpProfiles.length,
+    });
+    model = picked.model;
+    autoOut = { auto: true, auto_reason: picked.reason };
+  } else if (requestedModel && !(await isAllowedChatModel(requestedModel, auth.apiKey, auth.model))) {
     return res.status(400).json({ error: 'That model is not available.' });
   }
-  const model = requestedModel || auth.model;
   const effort = resolveChatEffort(req.body?.effort);
   if (effort === false) {
     return res.status(400).json({ error: 'That effort level is not available.' });
@@ -419,7 +433,7 @@ router.post('/chat', authenticate, async (req, res) => {
       team_id: ctx.teamId,
       billing_source: auth.billingSource,
       key_scope: auth.keyScope,
-      model: reply.model,
+      model: reply.model, ...autoOut,
       effort: effort || null,
       input_tokens: reply.usage.input_tokens,
       output_tokens: reply.usage.output_tokens,
@@ -478,7 +492,7 @@ router.post('/chat', authenticate, async (req, res) => {
         res.json({
           reply: reply.text,
           conversation: conv,
-          model: reply.model,
+          model: reply.model, ...autoOut,
           usage: reply.usage,
           steps: reply.steps,
           artifacts: reply.artifacts,
@@ -520,7 +534,7 @@ router.post('/chat', authenticate, async (req, res) => {
       });
       if (reply.text && !streamedText) send({ type: 'delta', text: reply.text });
       const conv = await persistAndRecord(reply, agentExtra(reply));
-      send({ type: 'done', conversation: conv, model: reply.model, usage: reply.usage, steps: reply.steps });
+      send({ type: 'done', conversation: conv, model: reply.model, ...autoOut, usage: reply.usage, steps: reply.steps });
     } catch (err) {
       if (abortController.signal.aborted) {
         const usage = { input_tokens: estimateTokens(system), output_tokens: 0 };
@@ -544,7 +558,7 @@ router.post('/chat', authenticate, async (req, res) => {
       res.json({
         reply: reply.text,
         conversation: conv,
-        model: reply.model,
+        model: reply.model, ...autoOut,
         usage: reply.usage,
       });
     } catch (err) {
@@ -610,7 +624,7 @@ router.post('/chat', authenticate, async (req, res) => {
     send({
       type: 'done',
       conversation: conv,
-      model: reply.model,
+      model: reply.model, ...autoOut,
       usage: reply.usage,
     });
   } catch (err) {
