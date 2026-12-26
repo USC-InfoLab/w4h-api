@@ -1761,7 +1761,6 @@ function getAppSettings(req, res) {
   }
   res.json({
     helpEmail: process.env.HELP_EMAIL || '',
-    usageTracking: process.env.USAGE_TRACKING === 'true',
   });
 }
 
@@ -1771,10 +1770,9 @@ async function postAppSettings(req, res) {
     return res.status(403).json({ error: 'Unauthorized' });
   }
   const helpEmail = String(req.body?.helpEmail ?? '').trim();
-  const usageTracking = !!req.body?.usageTracking;
 
   try {
-    await writeEnvValues({ HELP_EMAIL: helpEmail, USAGE_TRACKING: usageTracking ? 'true' : 'false' });
+    await writeEnvValues({ HELP_EMAIL: helpEmail });
     return res.json({ success: true, message: 'App settings saved.' });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.code ? envSaveError(error) : 'Failed to save app settings.', details: error.message });

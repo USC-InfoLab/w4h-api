@@ -876,7 +876,7 @@ CREATE TABLE IF NOT EXISTS w4h.team_modules (
   slug text NOT NULL,
   title text NOT NULL,
   summary text NOT NULL DEFAULT '',
-  kind text NOT NULL DEFAULT 'sql' CHECK (kind IN ('notebook', 'cli', 'script', 'postgres_extension', 'dataset', 'sql', 'ingest')),
+  kind text NOT NULL DEFAULT 'sql' CHECK (kind IN ('notebook', 'cli', 'script', 'postgres_extension', 'dataset', 'sql', 'ingest', 'import_spec')),
   status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'ready', 'submitted')),
   files jsonb NOT NULL DEFAULT '{}'::jsonb,
   source_conversation_id uuid REFERENCES w4h.ai_conversations(id) ON DELETE SET NULL,
@@ -889,7 +889,18 @@ CREATE TABLE IF NOT EXISTS w4h.team_modules (
 CREATE INDEX IF NOT EXISTS idx_team_modules_team ON w4h.team_modules (team_id, updated_at DESC);
 ALTER TABLE w4h.team_modules DROP CONSTRAINT IF EXISTS team_modules_kind_check;
 ALTER TABLE w4h.team_modules ADD CONSTRAINT team_modules_kind_check
-  CHECK (kind IN ('notebook', 'cli', 'script', 'postgres_extension', 'dataset', 'sql', 'ingest'));
+  CHECK (kind IN ('notebook', 'cli', 'script', 'postgres_extension', 'dataset', 'sql', 'ingest', 'import_spec'));
+-- Device clock time zones (ADR-041 A1): the zone device clocks were set in, for this project,
+-- with per-subject exceptions until the study roster (ADR-039) carries device_time_zone.
+ALTER TABLE w4h.projects ADD COLUMN IF NOT EXISTS device_time_zone text;
+ALTER TABLE w4h.projects ADD COLUMN IF NOT EXISTS subject_device_time_zones jsonb NOT NULL DEFAULT '{}'::jsonb;
+-- Share with the W4H community (ADR-037 A1): the public repo a team links, and its submission.
+ALTER TABLE w4h.team_modules ADD COLUMN IF NOT EXISTS repo_url text;
+ALTER TABLE w4h.team_modules ADD COLUMN IF NOT EXISTS repo_tag text;
+ALTER TABLE w4h.team_modules ADD COLUMN IF NOT EXISTS submit_note text;
+ALTER TABLE w4h.team_modules ADD COLUMN IF NOT EXISTS submitted_at timestamptz;
+ALTER TABLE w4h.team_modules ADD COLUMN IF NOT EXISTS submitted_by integer REFERENCES w4h.users(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_team_modules_submitted ON w4h.team_modules (submitted_at DESC) WHERE status = 'submitted';
 
 CREATE TABLE IF NOT EXISTS w4h.ai_messages (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1144,9 +1155,15 @@ CREATE TABLE IF NOT EXISTS w4h.labs (
   slug text UNIQUE NOT NULL,
   name text NOT NULL,
   wordmark text CHECK (wordmark IS NULL OR char_length(wordmark) <= 24),
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deactivated')),
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- ADR-036 §8: self-service deactivate (any lab) or hard-delete (only once it has zero teams,
+-- enforced below by teams.lab_id ... ON DELETE RESTRICT, not just by application logic).
+ALTER TABLE w4h.labs ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active'
+  CHECK (status IN ('active', 'deactivated'));
+CREATE INDEX IF NOT EXISTS idx_labs_status ON w4h.labs (status);
 
 CREATE TABLE IF NOT EXISTS w4h.lab_members (
   lab_id uuid NOT NULL REFERENCES w4h.labs(id) ON DELETE CASCADE,

@@ -22,6 +22,11 @@ import {
   setLabLogo,
   clearLabLogo,
   getLabLogo,
+  countTeamsInLab,
+  labAdminsStrandedWithout,
+  deactivateLab,
+  reactivateLab,
+  deleteEmptyLab,
 } from '../lib/labs.js';
 
 const router = express.Router();
@@ -30,6 +35,7 @@ router.get('/', authenticate, listMyLabs);
 router.post('/', authenticate, createLab);
 router.get('/:id', authenticate, readLab);
 router.patch('/:id', authenticate, updateLab);
+router.delete('/:id', authenticate, deleteLab);
 router.get('/:id/logo', authenticate, readLogo);
 router.put('/:id/logo', authenticate, writeLogo);
 router.delete('/:id/logo', authenticate, deleteLogo);
@@ -45,6 +51,20 @@ async function requireLabAdmin(req, res) {
     deny(res, 403, 'Super admins do not manage labs.');
     return false;
   }
+  if (!(await isLabAdmin(req.user, req.params.id))) {
+    deny(res, 403, 'Lab Admin required');
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Deactivate, reactivate and delete (ADR-036 §8) are self-service for the lab's own Admin, same
+ * as every other lab action — but keep the Super admin as a backstop over any lab (abuse, or every
+ * Admin of a lab has left), unlike `requireLabAdmin` above which shuts Super admin out entirely.
+ */
+async function requireLabAdminOrSuperAdmin(req, res) {
+  if (isSuperAdmin(req.user?.role)) return true;
   if (!(await isLabAdmin(req.user, req.params.id))) {
     deny(res, 403, 'Lab Admin required');
     return false;
@@ -84,6 +104,7 @@ async function createLab(req, res) {
     });
     res.status(201).json({ lab: await getLab(team.lab_id), team });
   } catch (error) {
+    if (error.status) return deny(res, error.status, error.message);
     console.error('createLab:', error);
     res.status(500).json({ error: error.message });
   }
@@ -109,7 +130,86 @@ async function readLab(req, res) {
 }
 
 /** PATCH /labs/:id { name?, wordmark? } — wordmark '' or null clears it. */
+/** PATCH /labs/:id { status: 'active' | 'deactivated' } — ADR-036 §8. Self-service with a Super-admin backstop. */
+async function setLabStatus(req, res, status) {
+  if (!(await requireLabAdminOrSuperAdmin(req, res))) return;
+  const labId = req.params.id;
+  try {
+    const lab = await getLab(labId);
+    if (!lab) return deny(res, 404, 'Lab not found');
+    if (lab.status === status) return res.json(lab);
+    if (status === 'deactivated') {
+      const stranded = await labAdminsStrandedWithout(labId);
+      if (stranded.length) {
+        return deny(
+          res,
+          409,
+          `This would leave ${stranded.map((a) => a.name || a.email).join(', ')} with no active lab. Give them another lab first.`
+        );
+      }
+      const deactivatedTeamIds = await deactivateLab(query, labId);
+      for (const teamId of deactivatedTeamIds) {
+        await writeAuditLogSafe(req, {
+          action: 'team.deactivate', resourceType: 'team', resourceId: teamId, details: { via_lab: labId },
+        });
+      }
+      await writeAuditLogSafe(req, {
+        action: 'lab.deactivate', resourceType: 'lab', resourceId: labId,
+        details: { name: lab.name, teams_deactivated: deactivatedTeamIds },
+      });
+    } else {
+      await reactivateLab(query, labId);
+      await writeAuditLogSafe(req, {
+        action: 'lab.reactivate', resourceType: 'lab', resourceId: labId, details: { name: lab.name },
+      });
+    }
+    res.json(await getLab(labId));
+  } catch (error) {
+    if (error.status) return deny(res, error.status, error.message);
+    console.error('setLabStatus:', error);
+    res.status(500).json({ error: error.message });
+  }
+}
+
+/** DELETE /labs/:id — hard-delete, only once the lab has zero teams (ADR-036 §8, amends ADR-010). */
+async function deleteLab(req, res) {
+  if (!(await requireLabAdminOrSuperAdmin(req, res))) return;
+  const labId = req.params.id;
+  try {
+    const stranded = await labAdminsStrandedWithout(labId);
+    if (stranded.length) {
+      return deny(
+        res,
+        409,
+        `This would leave ${stranded.map((a) => a.name || a.email).join(', ')} with no active lab. Give them another lab first.`
+      );
+    }
+    const teamCount = await countTeamsInLab(labId);
+    if (teamCount > 0) {
+      return deny(res, 409, 'This lab still has a team. Move it to another lab, or deactivate the lab instead.');
+    }
+    const snapshot = await deleteEmptyLab(query, labId);
+    if (!snapshot) return deny(res, 404, 'Lab not found');
+    await writeAuditLogSafe(req, {
+      action: 'lab.delete',
+      resourceType: 'lab',
+      resourceId: labId,
+      details: { name: snapshot.name, slug: snapshot.slug, admins: snapshot.admins },
+    });
+    res.status(204).end();
+  } catch (error) {
+    if (error.status) return deny(res, error.status, error.message);
+    console.error('deleteLab:', error);
+    res.status(500).json({ error: error.message });
+  }
+}
+
 async function updateLab(req, res) {
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'status')) {
+    const status = String(req.body.status || '').trim();
+    if (status !== 'active' && status !== 'deactivated') return deny(res, 400, 'Invalid status');
+    return setLabStatus(req, res, status);
+  }
   if (!(await requireLabAdmin(req, res))) return;
   try {
     const sets = [];
@@ -217,6 +317,7 @@ async function addAdmin(req, res) {
     });
     res.status(201).json({ admins: await listLabAdmins(req.params.id) });
   } catch (error) {
+    if (error.status) return deny(res, error.status, error.message);
     console.error('addAdmin:', error);
     res.status(500).json({ error: error.message });
   }

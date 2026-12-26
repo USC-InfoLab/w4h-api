@@ -12,6 +12,7 @@ import {
   getTeamModuleFiles,
   packageFromFiles,
   inspectModuleFiles,
+  submitTeamModule,
 } from '../lib/team-modules.js';
 import { executeSqlPackage } from '../lib/sql-contribution-engine.js';
 
@@ -41,7 +42,8 @@ router.get('/:teamId/modules', authenticateJwtOrApiKey, async (req, res) => {
   try {
     const teamId = await requireMember(req, res);
     if (!teamId) return;
-    res.json({ modules: await listTeamModules(teamId) });
+    const isAdmin = await isTeamAdminOnTeam(req.user.id, teamId, req.user.role);
+    res.json({ modules: await listTeamModules(teamId, { isAdmin }) });
   } catch (err) {
     console.error('team modules list:', err);
     res.status(500).json({ error: err.message });
@@ -146,6 +148,25 @@ router.patch('/:teamId/modules/:slug', authenticateJwtOrApiKey, async (req, res)
       resourceType: 'team_module',
       resourceId: req.params.slug,
       details: { team_id: teamId, status: row.status },
+    });
+    res.json(row);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// Share with the W4H community: Admin submits the linked public repo for the catalog.
+router.post('/:teamId/modules/:slug/submit', authenticateJwtOrApiKey, async (req, res) => {
+  try {
+    const teamId = await requireAdmin(req, res);
+    if (!teamId) return;
+    const row = await submitTeamModule(teamId, req.params.slug, req.user.id, { note: req.body?.note });
+    if (!row) return res.status(404).json({ error: 'Not found' });
+    writeAuditLogSafe(req, {
+      action: 'team.module.submit',
+      resourceType: 'team_module',
+      resourceId: req.params.slug,
+      details: { team_id: teamId, repo_url: row.repo_url, repo_tag: row.repo_tag },
     });
     res.json(row);
   } catch (err) {

@@ -21,6 +21,7 @@ import {
   previewOrPinContributionVersion,
 } from '../lib/contributions-versions.js';
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
+import { listSubmittedModules } from '../lib/team-modules.js';
 import { query } from '../db.js';
 import { listMeasures, addMeasure, resolveMeasure, ProvenanceError } from '../lib/signal-provenance.js';
 import { acceptsFileUpload, fileInputForSlug, samplePackageForSlug } from '../lib/contribution-inputs.js';
@@ -71,6 +72,14 @@ router.put('/uploads/:uploadId/files/:name', authenticateJwtOrApiKey, (req, res)
 router.delete('/uploads/:uploadId/files/:name', authenticateJwtOrApiKey, (req, res) => deleteUploadFileRoute(req, res));
 router.delete('/uploads/:uploadId', authenticateJwtOrApiKey, (req, res) => deleteUploadRoute(req, res));
 // Measures (ADR-035): one platform-wide list; Super admin adds keys and tags catalog methods.
+// Team submissions waiting for the catalog (ADR-037 A1). Super admin only.
+router.get('/submissions', authenticate, requireSuperAdmin, async (req, res) => {
+  try {
+    res.json({ submissions: await listSubmittedModules() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 router.get('/measures', authenticateJwtOrApiKey, getMeasures);
 router.post('/measures', authenticate, requireSuperAdmin, postMeasure);
 router.get('/:slug', authenticateJwtOrApiKey, get);

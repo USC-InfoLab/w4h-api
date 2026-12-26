@@ -76,6 +76,7 @@ router.get('/:id/linkable-datasets', authenticateJwtOrApiKey, listLinkableDatase
 router.get('/:id', authenticateJwtApiKeyOrProjectDbToken, getProjectOverview);
 
 router.patch('/:id', authenticateJwtOrApiKey, updateProject);
+router.delete('/:id', authenticateJwtOrApiKey, deleteProject);
 router.post('/:id/members', authenticateJwtOrApiKey, addProjectMember);
 router.patch('/:id/members/:userId', authenticateJwtOrApiKey, updateProjectMemberRole);
 router.delete('/:id/members/:userId', authenticateJwtOrApiKey, removeProjectMember);
@@ -1159,6 +1160,31 @@ async function updateProject(req, res) {
       fields.push(`team_id = $${params.length}::uuid`);
     }
 
+    // Device clock time zones (ADR-041 A1).
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'device_time_zone')) {
+      const raw = req.body.device_time_zone;
+      const zone = raw == null || raw === '' ? null : String(raw).trim();
+      if (zone && !isTimeZone(zone)) return res.status(400).json({ error: `${zone} is not a time zone.` });
+      params.push(zone);
+      fields.push(`device_time_zone = $${params.length}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'subject_device_time_zones')) {
+      const raw = req.body.subject_device_time_zones || {};
+      if (typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length > 5000) {
+        return res.status(400).json({ error: 'subject_device_time_zones is a map of subject to time zone.' });
+      }
+      const clean = {};
+      for (const [subject, zone] of Object.entries(raw)) {
+        const key = String(subject).trim().slice(0, 120);
+        const z = String(zone || '').trim();
+        if (!key || !z) continue;
+        if (!isTimeZone(z)) return res.status(400).json({ error: `${z} is not a time zone.` });
+        clean[key] = z;
+      }
+      params.push(JSON.stringify(clean));
+      fields.push(`subject_device_time_zones = $${params.length}::jsonb`);
+    }
+
     // Launchers unused in Flexible mode / TRE — ignore payload if present
 
     const orgPayload = req.body?.organizations;
@@ -1208,6 +1234,45 @@ async function updateProject(req, res) {
     auditProjectAction(req, 'project.update', projectId);
   } catch (error) {
     res.status(500).json({ error: error.message || 'Failed to update project' });
+  }
+}
+
+/**
+ * DELETE /projects/:id — hard delete. Unlike archiving (reversible), this removes the project
+ * row and everything scoped to it (members, pages, reports, analyses, dataset links, db tokens —
+ * all `project_id ... ON DELETE CASCADE`). Linked datasets themselves are untouched; only the
+ * link goes away. Requires the typed project name so this isn't a one-click accident.
+ */
+async function deleteProject(req, res) {
+  const projectId = await resolveProjectId(req.params.id);
+  if (!projectId) return res.status(404).json({ error: 'Project not found' });
+  if (!(await canManageProject(projectId, req.user))) {
+    return res.status(403).json({ error: 'Unauthorized' });
+  }
+  try {
+    const existing = await query(`SELECT id, name, team_id FROM w4h.projects WHERE id = $1::uuid`, [projectId]);
+    if (!existing.rowCount) return res.status(404).json({ error: 'Project not found' });
+    const project = existing.rows[0];
+
+    const confirmName = String(req.body?.confirm_name || '').trim();
+    if (req.body?.confirm !== true || confirmName !== (project.name || '').trim()) {
+      return res.status(400).json({
+        error: 'Send confirm: true and confirm_name matching the project name exactly to delete it.',
+      });
+    }
+
+    await writeAuditLogSafe(req, {
+      action: 'project.delete',
+      resourceType: 'project',
+      resourceId: projectId,
+      details: { name: project.name, team_id: project.team_id },
+    });
+
+    await query(`DELETE FROM w4h.projects WHERE id = $1::uuid`, [projectId]);
+    res.status(204).end();
+  } catch (error) {
+    console.error('deleteProject:', error);
+    res.status(500).json({ error: error.message || 'Failed to delete project' });
   }
 }
 
@@ -3022,3 +3087,13 @@ async function saveQuerySignalHandler(req, res) {
 }
 
 export default router;
+
+/** An IANA time zone the runtime knows (America/Los_Angeles, Etc/GMT+8, UTC). */
+function isTimeZone(zone) {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -10,9 +10,10 @@ import {
   DEV_BILLING_SOURCE,
   createClaudeCodeDevMessage,
   streamClaudeCodeDevMessage,
+  runClaudeCodeDevAgent,
 } from '../lib/ai/claude-code-dev.js';
 import { estimateTokens, stripSuggestions } from '../lib/ai/reply.js';
-import { readAttachments, readDumpProfiles, withAttachments, withDumpProfiles } from '../lib/ai/attachments.js';
+import { readAttachments, readDumpProfiles, withAttachments, withDumpProfiles, dumpProfileText } from '../lib/ai/attachments.js';
 import { publicChatError } from '../lib/ai/errors.js';
 import { buildSystemPrompt } from '../lib/ai/prompt.js';
 import { agentEnabled, runAgent } from '../lib/ai/agent.js';
@@ -326,7 +327,7 @@ router.post('/chat', authenticate, async (req, res) => {
   // only; usage and audit records hold reason names, never the text.
   const phi = reviewPhi(messages, [
     ...files,
-    ...dumpProfiles.map((p) => ({ name: p.name, text: JSON.stringify(p) })),
+    ...dumpProfiles.map((p) => ({ name: p.name, text: dumpProfileText(p) })),
   ]);
   const reasonsOf = (found) => [...new Set(found.map((f) => f.reason))];
   if (phi.clear.length) {
@@ -458,10 +459,11 @@ router.post('/chat', authenticate, async (req, res) => {
   };
 
   // Agent mode (ADR-034): tools run as this user, inside the project they are looking at.
-  // Ask mode (body.agent === false) is Q&A only — no tools. Not on the dev Claude Code path
-  // (no tool support there) and not in the Platform Admin shell.
+  // Ask mode (body.agent === false) is Q&A only — no tools. Not in the Platform Admin shell.
+  // On the dev Claude Code path, Claude Code runs the loop with the same W4H tools.
   const wantAgent = req.body?.agent !== false;
-  if (agentEnabled() && wantAgent && !useClaudeCodeDev && ctx.shell === 'app') {
+  const agentRunner = useClaudeCodeDev ? runClaudeCodeDevAgent : runAgent;
+  if (agentEnabled() && wantAgent && ctx.shell === 'app') {
     let projectId = null;
     if (ctx.projectId) {
       const pid = await resolveProjectId(ctx.projectId).catch(() => null);
@@ -487,7 +489,7 @@ router.post('/chat', authenticate, async (req, res) => {
 
     if (!ctx.stream) {
       try {
-        const reply = await runAgent(agentArgs);
+        const reply = await agentRunner(agentArgs);
         const conv = await persistAndRecord(reply, agentExtra(reply));
         res.json({
           reply: reply.text,
@@ -519,7 +521,7 @@ router.post('/chat', authenticate, async (req, res) => {
     const doneSteps = [];
     try {
       let streamedText = false;
-      const reply = await runAgent({
+      const reply = await agentRunner({
         ...agentArgs,
         signal: abortController.signal,
         onDelta: (text) => {

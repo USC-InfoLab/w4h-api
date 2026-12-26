@@ -29,7 +29,6 @@ import {
   authCapabilities,
   normalizeTeamMemberRole,
   canManageTeamAsync,
-  userHasTeamAdminMembership,
 } from '../lib/utils/user.js';
 import {
   isLabAdmin,
@@ -66,6 +65,7 @@ router.post('/add', auth.authenticate, addUser);
 router.post('/set', auth.authenticate, auth.requireTeamAdmin, setUser);
 router.post('/discontinue', auth.authenticate, auth.requireTeamAdmin, discontinueUser);
 router.post('/resume', auth.authenticate, auth.requireTeamAdmin, resumeUser);
+router.delete('/:id/revoke', auth.authenticate, auth.requirePlatformAdmin, revokeUser);
 router.delete('/:email', auth.authenticate, auth.requirePlatformAdmin, del);
 router.get('/roles', auth.authenticate, auth.requireTeamAdmin, roles);
 
@@ -388,10 +388,9 @@ async function loadManageableUser(req, { email, userId }) {
     if (!theirTeams.some((id) => myTeams.includes(id))) {
       return { error: { status: 403, message: 'Unauthorized' } };
     }
-    // Team admins may only manage Project users in their team.
-    if (await userHasTeamAdminMembership(target.id)) {
-      return { error: { status: 403, message: 'Team admins can only discontinue Project users in their team' } };
-    }
+    // A team admin may discontinue anyone sharing one of their teams, including a fellow
+    // Admin — this is fully audited (writeAuthAudit below), so there is no separate escalation
+    // step to a Super admin for it.
   }
 
   return { target };
@@ -485,6 +484,83 @@ async function resumeUser(req, res) {
     });
   } catch (error) {
     console.error('Resume user error:', error);
+    res.status(500).json({ error: error.message });
+  }
+}
+
+async function revokeUser(req, res) {
+  try {
+    const userId = Number(req.params.id);
+    if (!Number.isFinite(userId)) {
+      return res.status(400).json({ error: 'Invalid user id' });
+    }
+    if (userId === Number(req.user.id)) {
+      return res.status(400).json({ error: 'You cannot revoke your own account' });
+    }
+
+    const result = await query(
+      `SELECT id, name, email, role FROM ${SCHEMA}.${TABLE} WHERE id = $1`,
+      [userId]
+    );
+    if (!result.rowCount) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    const target = result.rows[0];
+
+    if (isSuperAdmin(target.role)) {
+      const superAdminCount = await query(
+        `SELECT COUNT(*)::int AS n FROM ${SCHEMA}.${TABLE} WHERE role = $1`,
+        [USER_ROLES.SUPER_ADMIN]
+      );
+      if (superAdminCount.rows[0].n <= 1) {
+        return res.status(400).json({ error: 'At least one Super admin must remain. Promote another account first.' });
+      }
+    }
+
+    // Revoking removes every team seat at once (CASCADE), which could leave a team with no
+    // Admin left to manage it — block and name the team(s) so one gets a new Admin first.
+    const orphanedTeams = await query(
+      `SELECT t.name
+       FROM ${SCHEMA}.team_members tm
+       JOIN ${SCHEMA}.teams t ON t.id = tm.team_id
+       WHERE tm.user_id = $1 AND tm.role = 'team_admin'
+         AND NOT EXISTS (
+           SELECT 1 FROM ${SCHEMA}.team_members x
+           WHERE x.team_id = tm.team_id AND x.role = 'team_admin' AND x.user_id <> tm.user_id
+         )`,
+      [userId]
+    );
+    if (orphanedTeams.rowCount) {
+      const names = orphanedTeams.rows.map((r) => r.name).join(', ');
+      return res.status(400).json({
+        error: `They are the only Admin on: ${names}. Make someone else Admin there first.`,
+      });
+    }
+
+    // created_by is ON DELETE RESTRICT on projects, by design (a project always has a known
+    // creator) — surface that as a clear instruction instead of a raw DB error.
+    const ownedProjects = await query(
+      `SELECT name FROM ${SCHEMA}.projects WHERE created_by = $1`,
+      [userId]
+    );
+    if (ownedProjects.rowCount) {
+      const names = ownedProjects.rows.map((r) => r.name).join(', ');
+      return res.status(400).json({
+        error: `They are the creator of record on: ${names}. Reassign or remove those projects first.`,
+      });
+    }
+
+    await writeAuthAudit(req, {
+      userId: req.user.id,
+      action: 'user.revoked',
+      details: { target_user_id: target.id, email: target.email, name: target.name },
+    });
+
+    await query(`DELETE FROM ${SCHEMA}.${TABLE} WHERE id = $1`, [userId]);
+
+    res.json({ success: true, message: 'Account permanently removed.' });
+  } catch (error) {
+    console.error('Revoke user error:', error);
     res.status(500).json({ error: error.message });
   }
 }
@@ -790,6 +866,7 @@ async function setUser(req, res) {
       res.json({ error: 'User not found' });
     }
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
     console.error('Set user error:', error);
     res.status(500).json({ error: error.message });
   }

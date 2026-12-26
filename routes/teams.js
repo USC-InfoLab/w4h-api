@@ -20,6 +20,9 @@ import {
   moveTeamToLab,
 } from '../lib/labs.js';
 import { writeAuditLogSafe } from '../lib/utils/audit.js';
+import { isMailerConfigured, sendMail } from '../lib/mailer.js';
+import { appBaseUrl } from '../lib/invitations.js';
+import { escapeHtml } from '../lib/access-requests.js';
 
 const router = express.Router();
 const SCHEMA = 'w4h';
@@ -29,6 +32,7 @@ router.post('/', authenticate, createTeam);
 router.get('/:id', authenticate, getTeam);
 router.patch('/:id', authenticate, requireTeamAdmin, updateTeam);
 router.post('/:id/move', authenticate, requireTeamAdmin, moveTeam);
+router.delete('/:id', authenticate, requireTeamAdmin, deleteTeam);
 router.post('/:id/members', authenticate, requireTeamAdmin, addTeamMember);
 router.patch('/:id/members/:userId', authenticate, requireTeamAdmin, updateTeamMember);
 router.delete('/:id/members/:userId', authenticate, requireTeamAdmin, removeTeamMember);
@@ -251,7 +255,7 @@ async function addTeamMember(req, res) {
       return res.status(403).json({ error: 'Unauthorized' });
     }
 
-    const team = await query(`SELECT id FROM ${SCHEMA}.teams WHERE id = $1::uuid`, [teamId]);
+    const team = await query(`SELECT id, name FROM ${SCHEMA}.teams WHERE id = $1::uuid`, [teamId]);
     if (!team.rowCount) {
       return res.status(404).json({ error: 'Team not found' });
     }
@@ -336,6 +340,27 @@ async function addTeamMember(req, res) {
       });
     }
 
+    // Existing account, not a new invite — let them know they now have access, same as an
+    // invite email would, but worded for someone who can already sign in.
+    if (isMailerConfigured() && target.email) {
+      const teamName = team.rows[0].name || 'a team';
+      const link = appBaseUrl();
+      sendMail({
+        to: target.email,
+        subject: `You've been added to ${teamName} on W4H`,
+        text:
+          `Hello ${target.name || target.email},\n\n` +
+          `You have been added to the ${teamName} team on W4H.\n\n` +
+          (link ? `Sign in to see it: ${link}\n\n` : '') +
+          `If you did not expect this, contact your team admin.\n`,
+        html:
+          `<p>Hello ${escapeHtml(target.name || target.email)},</p>` +
+          `<p>You have been added to the <strong>${escapeHtml(teamName)}</strong> team on W4H.</p>` +
+          (link ? `<p><a href="${link}">Sign in to see it</a></p>` : '') +
+          `<p>If you did not expect this, contact your team admin.</p>`,
+      }).catch((err) => console.error('addTeamMember notification email failed:', err));
+    }
+
     const members = await listTeamMembers(teamId);
     res.status(201).json({
       success: true,
@@ -344,6 +369,7 @@ async function addTeamMember(req, res) {
       members
     });
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
     console.error('addTeamMember:', error);
     res.status(500).json({ error: error.message });
   }
@@ -397,6 +423,7 @@ async function updateTeamMember(req, res) {
     const members = await listTeamMembers(teamId);
     res.json({ success: true, message: 'Member role updated', members });
   } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
     console.error('updateTeamMember:', error);
     res.status(500).json({ error: error.message });
   }
@@ -418,7 +445,6 @@ async function removeTeamMember(req, res) {
 
     const current = await query(
       `SELECT tm.role,
-              (SELECT COUNT(*)::int FROM ${SCHEMA}.team_members x WHERE x.user_id = tm.user_id) AS team_count,
               (SELECT COUNT(*)::int FROM ${SCHEMA}.team_members x
                 WHERE x.team_id = tm.team_id AND x.role = 'team_admin') AS admin_count
        FROM ${SCHEMA}.team_members tm
@@ -428,12 +454,9 @@ async function removeTeamMember(req, res) {
     if (!current.rowCount) {
       return res.status(404).json({ error: 'Member not found on this team' });
     }
-    // Everyone but a Super admin keeps at least one team (R-06); discontinue the account instead.
-    if (current.rows[0].team_count <= 1) {
-      return res.status(400).json({
-        error: 'A user must belong to at least one team. Add them to another team first, or discontinue the account.',
-      });
-    }
+    // Removing someone's last team is allowed: their account stays active, just with no team,
+    // lab or project until an Admin adds them to one again. Account-level cleanup (login/API
+    // access) is a separate action — discontinue — not implied by losing a team seat.
     if (await isLabAdmin({ id: userId, role: null }, await labIdForTeam(teamId))) {
       return res.status(400).json({
         error: 'They are an Admin of this lab, so they are on every team in it. Remove them as Admin in Lab settings first.',
@@ -499,6 +522,58 @@ async function moveTeam(req, res) {
     res.json({ success: true, team_id: teamId, lab_id: toLabId });
   } catch (error) {
     console.error('moveTeam:', error);
+    res.status(500).json({ error: error.message });
+  }
+}
+
+/**
+ * DELETE /teams/:id — hard delete, only once the team has no project and no dataset left (same
+ * "empty first" shape as the lab hard-delete, ADR-036 §8, one level down). A team that still owns
+ * either is not scaffolding — delete or move those first. `team_members` cascades; nothing else
+ * does (PHI-bearing rows are never reachable from this: `projects.team_id` is `ON DELETE RESTRICT`
+ * and would refuse the delete outright if the checks below were skipped).
+ */
+async function deleteTeam(req, res) {
+  try {
+    const teamId = req.params.id;
+    const labId = await labIdForTeam(teamId);
+    if (!labId) return res.status(404).json({ error: 'Team not found' });
+    if (!isSuperAdmin(req.user.role) && !(await isLabAdmin(req.user, labId))) {
+      return res.status(403).json({ error: 'Unauthorized' });
+    }
+    const name = await query(`SELECT name FROM ${SCHEMA}.teams WHERE id = $1::uuid`, [teamId]);
+    if (!name.rowCount) return res.status(404).json({ error: 'Team not found' });
+
+    const projectCount = await query(`SELECT COUNT(*)::int AS n FROM ${SCHEMA}.projects WHERE team_id = $1::uuid`, [teamId]);
+    if (projectCount.rows[0].n > 0) {
+      return res.status(409).json({
+        error: `This team still owns ${projectCount.rows[0].n} ${projectCount.rows[0].n === 1 ? 'project' : 'projects'}. Delete or move them first.`,
+      });
+    }
+    const datasetCount = await query(`SELECT COUNT(*)::int AS n FROM ${SCHEMA}.datasets WHERE team_id = $1::uuid`, [teamId]);
+    if (datasetCount.rows[0].n > 0) {
+      return res.status(409).json({
+        error: `This team still owns ${datasetCount.rows[0].n} ${datasetCount.rows[0].n === 1 ? 'dataset' : 'datasets'}. Delete or reassign them first.`,
+      });
+    }
+
+    const confirmName = String(req.body?.confirm_name || '').trim();
+    if (req.body?.confirm !== true || confirmName !== (name.rows[0].name || '').trim()) {
+      return res.status(400).json({
+        error: 'Send confirm: true and confirm_name matching the team name exactly to delete it.',
+      });
+    }
+
+    await writeAuditLogSafe(req, {
+      action: 'team.delete',
+      resourceType: 'team',
+      resourceId: teamId,
+      details: { name: name.rows[0].name, lab_id: labId },
+    });
+    await query(`DELETE FROM ${SCHEMA}.teams WHERE id = $1::uuid`, [teamId]);
+    res.status(204).end();
+  } catch (error) {
+    console.error('deleteTeam:', error);
     res.status(500).json({ error: error.message });
   }
 }
