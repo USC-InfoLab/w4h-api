@@ -26,6 +26,8 @@ import { writeAuditLog, writeAuditLogSafe } from '../lib/utils/audit.js';
 import { envFilePath, envExamplePath } from '../lib/env-path.js';
 import { buildUsageExport, clampDays, clampWindowEnd, toCsv } from '../lib/usage-export.js';
 import { DEFAULT_ANALYSIS_KEYS } from '../lib/project-analyses.js';
+import { TEAM_STUDIES_SQL } from '../lib/team-home.js';
+import { authorizeAiCall } from '../lib/ai/keys.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -503,6 +505,7 @@ async function getTeamHome(req, res) {
           projects_without_docs: 0,
         },
         recent_projects: [],
+        studies: [],
         links: { hipaa_checklist_slug: 'hipaa-compliance' },
         note: 'You are not Team admin on any team yet. Ask a Super admin to assign you.',
       });
@@ -590,7 +593,8 @@ async function getTeamHome(req, res) {
          WHERE p.team_id = ANY($1::uuid[])
            AND p.status = 'active'
            AND NOT EXISTS (
-             SELECT 1 FROM w4h.project_docs pd WHERE pd.project_id = p.id
+             SELECT 1 FROM w4h.project_pages pg
+             WHERE pg.project_id = p.id AND (TRIM(pg.md) <> '' OR TRIM(pg.html) <> '')
            )`,
         [teamIds]
       ).catch(() => ({ rows: [{ n: 0 }] })),
@@ -606,6 +610,13 @@ async function getTeamHome(req, res) {
     ]);
 
     const members = membersRes.rows[0] || {};
+    const studiesRes = await query(TEAM_STUDIES_SQL, [teamIds]);
+    // AI works with a lab key or a platform key; flag only when an administered team has neither.
+    const aiChecks = await Promise.all(
+      teamIds.map((teamId) =>
+        authorizeAiCall({ user: req.user, teamId, shell: 'app' }).catch(() => null)
+      )
+    );
     res.json({
       teams: teamsRes.rows,
       kpis: {
@@ -622,8 +633,10 @@ async function getTeamHome(req, res) {
       attention: {
         invites_pending: invitesRes.rows[0]?.n ?? 0,
         projects_without_docs: docsGapRes.rows[0]?.n ?? 0,
+        ai_key_missing: aiChecks.some((a) => a && !a.allowed && a.status === 503),
       },
       recent_projects: recentProjectsRes.rows,
+      studies: studiesRes.rows,
       irb: {
         available: false,
         message: 'IRB access reports for your team’s datasets and projects are coming soon (H-09a).',

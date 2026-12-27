@@ -49,7 +49,12 @@ async function actorIsScopedTeamAdmin(user) {
 async function listTeamMembers(teamId) {
   const members = await query(
     `SELECT u.id, u.name, u.email, u.role AS platform_role, u.status,
-            tm.role AS team_role
+            tm.role AS team_role,
+            EXISTS (
+              SELECT 1 FROM ${SCHEMA}.lab_members lm
+              JOIN ${SCHEMA}.teams t ON t.lab_id = lm.lab_id
+              WHERE t.id = tm.team_id AND lm.user_id = u.id
+            ) AS is_lab_admin
      FROM ${SCHEMA}.team_members tm
      JOIN ${SCHEMA}.users u ON u.id = tm.user_id
      WHERE tm.team_id = $1::uuid
@@ -64,6 +69,7 @@ async function listTeamMembers(teamId) {
     role: m.platform_role,
     platform_role: m.platform_role,
     team_role: m.team_role || TEAM_MEMBER_ROLES.MEMBER,
+    is_lab_admin: !!m.is_lab_admin,
   }));
 }
 
